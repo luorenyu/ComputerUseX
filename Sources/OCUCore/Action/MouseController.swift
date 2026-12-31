@@ -192,10 +192,14 @@ public final class MouseController: @unchecked Sendable {
         windowID: UInt32? = nil,
         pid: Int32? = nil,
         label: String? = nil,
-        targetRect: ScreenRect? = nil
+        targetRect: ScreenRect? = nil,
+        focus: Bool = false
     ) throws {
         let actionGeneration = UserInputArbitrator.shared.beginAgentAction()
         let isVirtual = virtualCursor ?? useVirtualCursorByDefault
+        if let refusal = BackgroundGuard.evaluateMove(focus: focus, virtualCursor: isVirtual) {
+            throw OCUError.refused(refusal)
+        }
         try RealtimeSafetyMonitor.shared.require("move", target: label)
         if isVirtual {
             try KillSwitchMonitor.shared.verifySafeToProceed()
@@ -291,7 +295,8 @@ public final class MouseController: @unchecked Sendable {
         clickCount: Int = 1,
         axNative: Bool = false,
         virtualCursor: Bool? = nil,
-        confirm: Bool = false
+        confirm: Bool = false,
+        focus: Bool = false
     ) throws -> ActionOutcome {
         let startTime = Date()
         let actionGeneration = UserInputArbitrator.shared.beginAgentAction()
@@ -314,11 +319,15 @@ public final class MouseController: @unchecked Sendable {
             let el = try ElementSnapshotStore.shared.resolveTarget(targetRef)
             try KillSwitchMonitor.shared.verifyAppAllowed(el.appName)
             if !confirm, Self.destructiveGuardEnabled, Self.isDestructiveLabel(el.label) {
-                throw OCUError(
-                    code: .confirmationRequired,
-                    message: "\(el.ref) \"\(el.label)\" looks destructive or irreversible; not clicked.",
-                    recoveryHint: "Ask the user to approve this exact action, then repeat the click with --confirm (MCP: confirm=true)."
+                let refusal = RefusalDetails(
+                    refusalCode: .confirmationRequired,
+                    reason: "\(el.ref) \"\(el.label)\" looks destructive or irreversible; not clicked.",
+                    suggestion: "Ask the user to approve this exact action, then repeat the click with --confirm (MCP: confirm=true).",
+                    requiresFocus: false,
+                    targetApp: el.appName,
+                    targetWindowID: el.windowID
                 )
+                throw OCUError.refused(refusal, code: .confirmationRequired)
             }
             resolvedElement = el
             targetPoint = ScreenPoint(x: el.centerPoint.x + offsetX, y: el.centerPoint.y + offsetY)
@@ -490,10 +499,37 @@ public final class MouseController: @unchecked Sendable {
                 }
 
                 defer { restoreUserFocusIfNeeded(effPid) }
+                if !nativeOrDomHandled && !focus {
+                    let env = BackgroundGuard.liveEnvironment(
+                        at: targetPoint,
+                        pid: effPid > 0 ? effPid : nil,
+                        windowID: effWid > 0 ? effWid : nil,
+                        appName: effAppName
+                    )
+                    if let refusal = BackgroundGuard.evaluateCoordinateFallbackClick(
+                        focus: false,
+                        virtualCursor: isVirtual,
+                        nativeHandled: false,
+                        env: env
+                    ) {
+                        if !env.isOnCurrentSpace {
+                            SpaceFocusMonitor.shared.recordSubStepMarker("performBackgroundClick(skipped-crossSpace)")
+                            throw OCUError.refused(refusal, code: .actionNotDispatched)
+                        }
+                        throw OCUError.refused(refusal)
+                    }
+                }
+                if !nativeOrDomHandled && focus && effPid > 0,
+                   let running = NSRunningApplication(processIdentifier: effPid),
+                   NSWorkspace.shared.frontmostApplication?.processIdentifier != effPid {
+                    running.unhide()
+                    running.activate()
+                    Thread.sleep(forTimeInterval: 0.12)
+                }
                 let dispatch = try Self.dispatchVirtualClick(
                     nativeHandled: nativeOrDomHandled,
                     hasWindow: effPid > 0 && effWid > 0,
-                    onCurrentSpace: SpaceFocusMonitor.shared.isWindowOnCurrentSpace(windowID: effWid, pid: effPid)
+                    onCurrentSpace: focus ? true : SpaceFocusMonitor.shared.isWindowOnCurrentSpace(windowID: effWid, pid: effPid)
                 ) {
                     AXScanner.shared.focusElementAtPosition(pid: effPid, point: targetPoint)
                     SyntheticFocusEnforcer.shared.performBackgroundClick(
@@ -518,6 +554,22 @@ public final class MouseController: @unchecked Sendable {
                 )
             }
 
+            if !focus {
+                let env = BackgroundGuard.liveEnvironment(
+                    at: targetPoint,
+                    pid: effPid > 0 ? effPid : nil,
+                    windowID: effWid > 0 ? effWid : nil,
+                    appName: effAppName
+                )
+                if let refusal = BackgroundGuard.evaluateCoordinateFallbackClick(
+                    focus: false,
+                    virtualCursor: false,
+                    nativeHandled: false,
+                    env: env
+                ) {
+                    throw OCUError.refused(refusal)
+                }
+            }
             let cgPoint = targetPoint.cgPoint
             let (downType, upType, cgButton) = mouseEventTypes(for: button)
 
@@ -566,13 +618,23 @@ public final class MouseController: @unchecked Sendable {
     ) throws -> String {
         if nativeHandled { return "native" }
         guard hasWindow else {
-            throw OCUError(code: .actionNotDispatched, message: "No target window for the background click.",
-                           recoveryHint: "Take a fresh snapshot of the intended window before retrying.")
+            let refusal = RefusalDetails(
+                refusalCode: .windowScopeUnproven,
+                reason: "No target window for the background click.",
+                suggestion: "Take a fresh snapshot of the intended window before retrying.",
+                requiresFocus: false
+            )
+            throw OCUError.refused(refusal, code: .actionNotDispatched)
         }
         guard onCurrentSpace() else {
             SpaceFocusMonitor.shared.recordSubStepMarker("performBackgroundClick(skipped-crossSpace)")
-            throw OCUError(code: .actionNotDispatched, message: "Background click was not sent: the target window is on another desktop Space and no native action handled it.",
-                           recoveryHint: "Do not type or press Return. Ask the user to bring that window onto the current Space, then take a fresh snapshot.")
+            let refusal = RefusalDetails(
+                refusalCode: .windowScopeUnproven,
+                reason: "Background click was not sent: the target window is on another desktop Space and no native action handled it.",
+                suggestion: "Do not type or press Return. Ask the user to bring that window onto the current Space, or explicitly pass focus: true, then take a fresh snapshot.",
+                requiresFocus: true
+            )
+            throw OCUError.refused(refusal, code: .actionNotDispatched)
         }
         dispatch()
         return "mouse-events-posted"
@@ -581,7 +643,8 @@ public final class MouseController: @unchecked Sendable {
     public func drag(
         from startPoint: ScreenPoint,
         to endPoint: ScreenPoint,
-        duration: TimeInterval = 0.30
+        duration: TimeInterval = 0.30,
+        focus: Bool = false
     ) throws -> ActionOutcome {
         let startTime = Date()
         let actionGeneration = UserInputArbitrator.shared.beginAgentAction()
@@ -589,6 +652,22 @@ public final class MouseController: @unchecked Sendable {
         try RealtimeSafetyMonitor.shared.require("drag")
 
         let startWin = SyntheticFocusEnforcer.shared.resolveTargetWindow(at: startPoint, preferredPid: lastTargetPid)
+        // Check background-first safety BEFORE moving any pointer or triggering ripples/HID drag events.
+        let isTitlebarBackgroundMove = startWin.map { rw in
+            !SyntheticFocusEnforcer.shared.isWindowFrontmostOnScreen(windowID: rw.windowID, pid: rw.pid) &&
+            startPoint.y >= rw.bounds.y && (startPoint.y - rw.bounds.y) <= 40.0
+        } ?? false
+        if !focus && !isTitlebarBackgroundMove {
+            let env = BackgroundGuard.liveEnvironment(
+                at: startPoint,
+                pid: startWin?.pid,
+                windowID: startWin?.windowID,
+                appName: startWin?.appName
+            )
+            if let refusal = BackgroundGuard.evaluateDrag(focus: false, axWindowMoveHandled: false, env: env) {
+                throw OCUError.refused(refusal)
+            }
+        }
         if let rw = startWin {
             saveTargetContext(pid: rw.pid, windowID: rw.windowID, bounds: rw.bounds, appName: rw.appName)
             KillSwitchMonitor.shared.emitHUDEvent(
@@ -681,6 +760,17 @@ public final class MouseController: @unchecked Sendable {
                     details: "method=ax-window-move, winID=\(rw.windowID)",
                     elapsedMs: ms
                 )
+            }
+            if !focus {
+                let env = BackgroundGuard.liveEnvironment(
+                    at: startPoint,
+                    pid: startWin?.pid,
+                    windowID: startWin?.windowID,
+                    appName: startWin?.appName
+                )
+                if let refusal = BackgroundGuard.evaluateDrag(focus: false, axWindowMoveHandled: false, env: env) {
+                    throw OCUError.refused(refusal)
+                }
             }
         }
 
@@ -782,7 +872,8 @@ public final class MouseController: @unchecked Sendable {
         target: String? = nil,
         x: Double? = nil,
         y: Double? = nil,
-        to destination: String? = nil
+        to destination: String? = nil,
+        focus: Bool = false
     ) throws -> ActionOutcome {
         let startTime = Date()
         let actionGeneration = UserInputArbitrator.shared.beginAgentAction()
@@ -902,6 +993,15 @@ public final class MouseController: @unchecked Sendable {
                 cdpDone = true
             }
             if !cdpDone {
+                let env = BackgroundGuard.liveEnvironment(
+                    at: scrollPoint,
+                    pid: wc.pid,
+                    windowID: wc.windowID,
+                    appName: wc.appName
+                )
+                if let refusal = BackgroundGuard.evaluateScroll(focus: focus, handledByNativeOrDOM: false, env: env) {
+                    throw OCUError.refused(refusal)
+                }
                 mode = KeyboardController.shared.scrollWithKeys(
                     dx: dx, dy: dy, to: destination, pid: wc.pid, pageHeight: wc.bounds.height
                 ) + " (unverified: page must have focus, not a text field)"
@@ -921,6 +1021,18 @@ public final class MouseController: @unchecked Sendable {
         let stepDx = Int32((dx / Double(steps)).rounded())
         let stepDy = Int32((dy / Double(steps)).rounded())
         let scrollLoc = scrollPoint.cgPoint
+
+        if !focus {
+            let env = BackgroundGuard.liveEnvironment(
+                at: scrollPoint,
+                pid: winContext?.pid,
+                windowID: winContext?.windowID,
+                appName: winContext?.appName
+            )
+            if let refusal = BackgroundGuard.evaluateScroll(focus: false, handledByNativeOrDOM: false, env: env) {
+                throw OCUError.refused(refusal)
+            }
+        }
 
         if useVirtualCursorByDefault, let wc = winContext {
             if BrowserBridgeController.shared.isBrowserApp(wc.appName, pid: wc.pid) {

@@ -525,9 +525,12 @@ public final class AppWorkspaceController: @unchecked Sendable {
     /// temporarily focuses the target app if needed, sends `Cmd+Shift+G` (Go to Folder), pastes the absolute
     /// file path (while preserving the user's clipboard), confirms the path selection, confirms the Open dialog,
     /// and restores the user's previous foreground app.
-    public func uploadFileInOpenPanel(filePath: String, appName: String? = nil) throws -> ActionOutcome {
+    public func uploadFileInOpenPanel(filePath: String, appName: String? = nil, focus: Bool = false) throws -> ActionOutcome {
         let startTime = Date()
         try KillSwitchMonitor.shared.verifySafeToProceed()
+        if let refusal = BackgroundGuard.evaluateUploadFile(focus: focus, targetApp: appName) {
+            throw OCUError.refused(refusal)
+        }
         let expandedPath = (filePath as NSString).expandingTildeInPath
         guard FileManager.default.fileExists(atPath: expandedPath) else {
             throw OCUError(

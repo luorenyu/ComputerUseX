@@ -184,6 +184,48 @@ public final class SyntheticFocusEnforcer: @unchecked Sendable {
         return false
     }
 
+    /// Returns the topmost visible window from another application that occludes `point` (if any).
+    public func occludingWindowInfo(
+        at point: ScreenPoint,
+        forPid pid: Int32
+    ) -> (pid: Int32, windowID: UInt32, appName: String)? {
+        guard pid > 0,
+              let onScreenList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        for dict in onScreenList {
+            guard let ownerPid = dict[kCGWindowOwnerPID as String] as? Int32,
+                  ownerPid != selfPid,
+                  let layer = dict[kCGWindowLayer as String] as? Int,
+                  let boundsDict = dict[kCGWindowBounds as String] as? [String: CGFloat] else {
+                continue
+            }
+            if let alpha = dict[kCGWindowAlpha as String] as? Double, alpha <= 0.05 {
+                continue
+            }
+            let ownerName = (dict[kCGWindowOwnerName as String] as? String) ?? ""
+            if isSystemPanelOrOverlayProcess(pid: ownerPid, ownerName: ownerName) { continue }
+            let rect = ScreenRect(
+                x: Double(boundsDict["X"] ?? 0),
+                y: Double(boundsDict["Y"] ?? 0),
+                width: Double(boundsDict["Width"] ?? 0),
+                height: Double(boundsDict["Height"] ?? 0)
+            )
+            if ownerPid == pid {
+                guard layer >= 0, rect.width >= 20, rect.height >= 20 else { continue }
+                if rect.contains(point) { return nil }
+            } else {
+                guard layer >= 0 && layer <= 25, rect.width >= 36, rect.height >= 36 else { continue }
+                if rect.contains(point) {
+                    let wid = (dict[kCGWindowNumber as String] as? UInt32) ?? 0
+                    return (ownerPid, wid, ownerName)
+                }
+            }
+        }
+        return nil
+    }
+
     /// Per-point visibility routing for desktop Virtual Cursor / Highlight / Click Ripple:
     /// shows on desktop whenever `point` itself is unoccluded on screen, even if another corner of the window is covered.
     public func isTargetPointVisibleOnDesktop(point: ScreenPoint, windowID: UInt32?, pid: Int32?) -> Bool {

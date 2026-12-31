@@ -88,7 +88,39 @@ public final class MCPServer: @unchecked Sendable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
 
         if !resp.ok {
-            let errText = (try? String(data: encoder.encode(resp.error), encoding: .utf8)) ?? "Unknown error"
+            var payload: [String: Any] = [:]
+            if let err = resp.error {
+                payload["code"] = err.code.rawValue
+                payload["message"] = err.message
+                payload["recoveryHint"] = err.recoveryHint
+                if let rc = err.refusalCode {
+                    payload["refusal_code"] = rc.rawValue
+                    payload["verification_status"] = ActionVerificationStatus.refused.rawValue
+                }
+            } else {
+                payload["message"] = "Unknown error"
+            }
+            if let refusal = resp.refusal ?? resp.error?.refusal,
+               let rData = try? JSONEncoder().encode(refusal),
+               let rObj = try? JSONSerialization.jsonObject(with: rData) {
+                payload["refusal"] = rObj
+                if payload["refusal_code"] == nil {
+                    payload["refusal_code"] = refusal.refusalCode.rawValue
+                    payload["verification_status"] = ActionVerificationStatus.refused.rawValue
+                }
+            }
+            if let out = resp.outcome,
+               let oData = try? JSONEncoder().encode(out),
+               let oObj = try? JSONSerialization.jsonObject(with: oData) {
+                payload["outcome"] = oObj
+            }
+            let errText: String
+            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+               let text = String(data: data, encoding: .utf8) {
+                errText = text
+            } else {
+                errText = (try? String(data: encoder.encode(resp.error), encoding: .utf8)) ?? "Unknown error"
+            }
             return [
                 "isError": true,
                 "content": [
@@ -248,6 +280,7 @@ public final class MCPServer: @unchecked Sendable {
                 command: "upload_file",
                 app: arguments["app"] as? String,
                 text: arguments["path"] as? String ?? "",
+                focus: arguments["focus"] as? Bool ?? false,
                 outputPath: arguments["path"] as? String
             )
         case "cux_secondary_action":
@@ -268,6 +301,7 @@ public final class MCPServer: @unchecked Sendable {
                 button: MouseButton(rawValue: btnStr) ?? .left,
                 clickCount: intVal(arguments["count"]) ?? 1,
                 axNative: arguments["ax_native"] as? Bool ?? false,
+                focus: arguments["focus"] as? Bool ?? false,
                 confirm: arguments["confirm"] as? Bool
             )
         case "cux_move":
@@ -277,7 +311,8 @@ public final class MCPServer: @unchecked Sendable {
                 x: doubleVal(arguments["x"]),
                 y: doubleVal(arguments["y"]),
                 dx: doubleVal(arguments["dx"]),
-                dy: doubleVal(arguments["dy"])
+                dy: doubleVal(arguments["dy"]),
+                focus: arguments["focus"] as? Bool ?? false
             )
         case "cux_type":
             return IPCRequest(
@@ -291,6 +326,7 @@ public final class MCPServer: @unchecked Sendable {
                 text: arguments["text"] as? String ?? "",
                 submit: arguments["submit"] as? Bool ?? false,
                 clearFirst: arguments["clear"] as? Bool ?? false,
+                focus: arguments["focus"] as? Bool ?? false,
                 force: arguments["force"] as? Bool,
                 outputPath: (arguments["image"] as? String) ?? (arguments["file"] as? String)
             )
@@ -306,7 +342,8 @@ public final class MCPServer: @unchecked Sendable {
         case "cux_press":
             return IPCRequest(
                 command: "press",
-                keys: arguments["keys"] as? String ?? ""
+                keys: arguments["keys"] as? String ?? "",
+                focus: arguments["focus"] as? Bool ?? false
             )
         case "cux_scroll":
             return IPCRequest(
@@ -316,7 +353,8 @@ public final class MCPServer: @unchecked Sendable {
                 y: doubleVal(arguments["y"]),
                 dx: doubleVal(arguments["dx"]) ?? 0,
                 dy: doubleVal(arguments["dy"]) ?? -240,
-                text: arguments["to"] as? String
+                text: arguments["to"] as? String,
+                focus: arguments["focus"] as? Bool ?? false
             )
         case "cux_drag":
             return IPCRequest(
@@ -327,6 +365,7 @@ public final class MCPServer: @unchecked Sendable {
                 y: doubleVal(arguments["from_y"]),
                 toX: doubleVal(arguments["to_x"]),
                 toY: doubleVal(arguments["to_y"]),
+                focus: arguments["focus"] as? Bool ?? false,
                 timeout: doubleVal(arguments["duration"])
             )
         case "cux_wait":
@@ -468,7 +507,8 @@ public final class MCPServer: @unchecked Sendable {
                     "type": "object",
                     "properties": [
                         "path": ["type": "string", "description": "Absolute or ~/ file path to select in the open file dialog"],
-                        "app": ["type": "string", "description": "Optional application name hosting the file dialog"]
+                        "app": ["type": "string", "description": "Optional application name hosting the file dialog"],
+                        "focus": ["type": "boolean", "description": "Explicitly allow bringing the file dialog to the foreground and sending Cmd+Shift+G (default: false; refused with focus_required unless true)"]
                     ],
                     "required": ["path"]
                 ]
@@ -499,6 +539,7 @@ public final class MCPServer: @unchecked Sendable {
                         "button": ["type": "string", "enum": ["left", "right", "center"], "description": "Mouse button (default: left)"],
                         "count": ["type": "integer", "description": "Click count: 1 for single click, 2 for double click (default: 1)"],
                         "ax_native": ["type": "boolean", "description": "Try triggering native kAXPressAction without moving physical mouse first (default: false)"],
+                        "focus": ["type": "boolean", "description": "Explicitly allow foreground activation or physical pointer fallback when target is occluded or off-Space (default: false)"],
                         "confirm": ["type": "boolean", "description": "Required to click elements whose label looks destructive/irreversible (Delete, Transfer, 删除...). Only set after the user approved that exact action."]
                     ]
                 ]
@@ -513,7 +554,8 @@ public final class MCPServer: @unchecked Sendable {
                         "x": ["type": "number", "description": "Screen X coordinate"],
                         "y": ["type": "number", "description": "Screen Y coordinate"],
                         "dx": ["type": "number", "description": "Relative X offset from target"],
-                        "dy": ["type": "number", "description": "Relative Y offset from target"]
+                        "dy": ["type": "number", "description": "Relative Y offset from target"],
+                        "focus": ["type": "boolean", "description": "Explicitly allow moving the physical pointer (default: false)"]
                     ]
                 ]
             ],
@@ -533,7 +575,8 @@ public final class MCPServer: @unchecked Sendable {
                         "clear": ["type": "boolean", "description": "Select all (Cmd+A) and delete existing text before typing (default: false)"],
                         "submit": ["type": "boolean", "description": "Press Return/Enter after typing (default: false)"],
                         "force": ["type": "boolean", "description": "Allow unverified focus when typing without a target; not for search or use with require_focus"],
-                        "require_focus": ["type": "boolean", "description": "Verify that the explicit native AX field is focused, replace its value and read it back. Requires target and clear=true; no submit, image, force, or coordinate targeting. Use for search."]
+                        "require_focus": ["type": "boolean", "description": "Verify that the explicit native AX field is focused, replace its value and read it back. Requires target and clear=true; no submit, image, force, or coordinate targeting. Use for search."],
+                        "focus": ["type": "boolean", "description": "Explicitly allow foreground keyboard/pasteboard fallback when native AX/DOM input is unavailable (default: false)"]
                     ]
                 ]
             ],
@@ -558,7 +601,8 @@ public final class MCPServer: @unchecked Sendable {
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "keys": ["type": "string", "description": "Key or shortcut combination (e.g. 'cmd+k', 'enter')"]
+                        "keys": ["type": "string", "description": "Key or shortcut combination (e.g. 'cmd+k', 'enter')"],
+                        "focus": ["type": "boolean", "description": "Explicitly allow focus-stealing/global shortcuts (e.g. cmd+l, cmd+shift+g) or off-Space delivery (default: false; refused with focus_required unless true)"]
                     ],
                     "required": ["keys"]
                 ]
@@ -574,7 +618,8 @@ public final class MCPServer: @unchecked Sendable {
                         "target": ["type": "string", "description": "Optional element reference (@e1) to hover before scrolling"],
                         "x": ["type": "number", "description": "Optional X coordinate to hover before scrolling"],
                         "y": ["type": "number", "description": "Optional Y coordinate to hover before scrolling"],
-                        "to": ["type": "string", "enum": ["top", "bottom"], "description": "Jump to the top or bottom of the page/view (overrides dx/dy)"]
+                        "to": ["type": "string", "enum": ["top", "bottom"], "description": "Jump to the top or bottom of the page/view (overrides dx/dy)"],
+                        "focus": ["type": "boolean", "description": "Explicitly allow foreground/fallback scroll when target is occluded or off-Space (default: false)"]
                     ]
                 ]
             ],
@@ -590,7 +635,8 @@ public final class MCPServer: @unchecked Sendable {
                         "from_y": ["type": "number", "description": "Start Y coordinate"],
                         "to_x": ["type": "number", "description": "Destination X coordinate"],
                         "to_y": ["type": "number", "description": "Destination Y coordinate"],
-                        "duration": ["type": "number", "description": "Drag duration in seconds (default: 0.3)"]
+                        "duration": ["type": "number", "description": "Drag duration in seconds (default: 0.3)"],
+                        "focus": ["type": "boolean", "description": "Explicitly allow physical HID cursor drag for non-titlebar drags (default: false; refused with background_unavailable unless true)"]
                     ]
                 ]
             ],

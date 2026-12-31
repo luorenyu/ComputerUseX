@@ -21,8 +21,13 @@ public final class ElementSnapshotStore: @unchecked Sendable {
     private var lastMetrics: PerceptionMetrics? = nil
 
     public var cacheDirectory: URL {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let dir = home.appendingPathComponent(".computerusex", isDirectory: true)
+        let dir: URL
+        if let custom = ProcessInfo.processInfo.environment["CUX_HOME_DIR"], !custom.isEmpty {
+            dir = URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true)
+        } else {
+            dir = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".computerusex", isDirectory: true)
+        }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }

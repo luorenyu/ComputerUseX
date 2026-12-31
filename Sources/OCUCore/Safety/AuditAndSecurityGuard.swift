@@ -372,8 +372,13 @@ public final class AuditAndSecurityGuard: @unchecked Sendable {
     private var sessionDeniedApps: Set<String> = []
 
     public var baseDirectory: URL {
-        let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".computerusex", isDirectory: true)
+        let dir: URL
+        if let custom = ProcessInfo.processInfo.environment["CUX_HOME_DIR"], !custom.isEmpty {
+            dir = URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true)
+        } else {
+            dir = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".computerusex", isDirectory: true)
+        }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }

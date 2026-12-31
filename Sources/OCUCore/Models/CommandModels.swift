@@ -4,6 +4,7 @@ public enum OCUErrorCode: String, Codable, Sendable {
     case permissionDenied = "ERR_PERMISSION_DENIED"
     case elementNotFound = "ERR_ELEMENT_NOT_FOUND"
     case elementStale = "ERR_ELEMENT_STALE"
+    case staleSnapshot = "ERR_STALE_SNAPSHOT"
     case appNotFound = "ERR_APP_NOT_FOUND"
     case userAborted = "ERR_USER_ABORTED"
     case humanTakeover = "ERR_HUMAN_TAKEOVER"
@@ -11,6 +12,12 @@ public enum OCUErrorCode: String, Codable, Sendable {
     case noFocusedField = "ERR_NO_FOCUSED_FIELD"
     case actionNotDispatched = "ERR_ACTION_NOT_DISPATCHED"
     case inputUnverified = "ERR_INPUT_UNVERIFIED"
+    case refused = "ERR_REFUSED"
+    case browserAuthRequired = "ERR_BROWSER_AUTH_REQUIRED"
+    case browserGrantExpired = "ERR_BROWSER_GRANT_EXPIRED"
+    case navEpochMismatch = "ERR_NAV_EPOCH_MISMATCH"
+    case batchPreflightFailed = "ERR_BATCH_PREFLIGHT_FAILED"
+    case batchCircuitBroken = "ERR_BATCH_CIRCUIT_BROKEN"
     case blockedApp = "ERR_BLOCKED_SENSITIVE_APP"
     case invalidArguments = "ERR_INVALID_ARGUMENTS"
     case captureFailed = "ERR_SCREEN_CAPTURE_FAILED"
@@ -19,19 +26,132 @@ public enum OCUErrorCode: String, Codable, Sendable {
     case ipcError = "ERR_IPC_ERROR"
 }
 
+/// Unified snake_case refusal codes emitted when ComputerUseX declines to steal focus,
+/// click through an occluded window, execute against stale state, or violate auth/batch guards.
+public enum RefusalCode: String, Codable, Equatable, Sendable, CaseIterable {
+    case backgroundUnavailable = "background_unavailable"
+    case targetOccluded = "target_occluded"
+    case windowScopeUnproven = "window_scope_unproven"
+    case focusRequired = "focus_required"
+    case staleSnapshot = "stale_snapshot"
+    case confirmationRequired = "confirmation_required"
+    case browserAuthRequired = "browser_auth_required"
+    case browserGrantExpired = "browser_grant_expired"
+    case navEpochMismatch = "nav_epoch_mismatch"
+    case batchPreflightFailed = "batch_preflight_failed"
+    case batchCircuitBroken = "batch_circuit_broken"
+}
+
+/// Unified post-action verification state attached to mutating action outcomes.
+public enum ActionVerificationStatus: String, Codable, Equatable, Sendable, CaseIterable {
+    case verified = "verified"
+    case delivered = "delivered"
+    case refused = "refused"
+    case unverifiable = "unverifiable"
+    case suspectedNoop = "suspected_noop"
+}
+
+public struct RefusalDetails: Codable, Equatable, Sendable {
+    public var refusalCode: RefusalCode
+    public var reason: String
+    public var suggestion: String
+    public var requiresFocus: Bool
+    public var targetApp: String?
+    public var targetWindowID: UInt32?
+    public var occludingApp: String?
+    public var snapshotId: String?
+    public var expectedSnapshotId: String?
+    public var currentNavEpoch: Int?
+    public var expectedNavEpoch: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case refusalCode = "refusal_code"
+        case reason
+        case suggestion
+        case requiresFocus = "requires_focus"
+        case targetApp = "target_app"
+        case targetWindowID = "target_window_id"
+        case occludingApp = "occluding_app"
+        case snapshotId = "snapshot_id"
+        case expectedSnapshotId = "expected_snapshot_id"
+        case currentNavEpoch = "current_nav_epoch"
+        case expectedNavEpoch = "expected_nav_epoch"
+    }
+
+    public init(
+        refusalCode: RefusalCode,
+        reason: String,
+        suggestion: String,
+        requiresFocus: Bool = false,
+        targetApp: String? = nil,
+        targetWindowID: UInt32? = nil,
+        occludingApp: String? = nil,
+        snapshotId: String? = nil,
+        expectedSnapshotId: String? = nil,
+        currentNavEpoch: Int? = nil,
+        expectedNavEpoch: Int? = nil
+    ) {
+        self.refusalCode = refusalCode
+        self.reason = reason
+        self.suggestion = suggestion
+        self.requiresFocus = requiresFocus
+        self.targetApp = targetApp
+        self.targetWindowID = targetWindowID
+        self.occludingApp = occludingApp
+        self.snapshotId = snapshotId
+        self.expectedSnapshotId = expectedSnapshotId
+        self.currentNavEpoch = currentNavEpoch
+        self.expectedNavEpoch = expectedNavEpoch
+    }
+}
+
 public struct OCUError: Error, LocalizedError, Codable, Equatable, Sendable {
     public var code: OCUErrorCode
     public var message: String
     public var recoveryHint: String
+    public var refusalCode: RefusalCode?
+    public var refusal: RefusalDetails?
 
-    public init(code: OCUErrorCode, message: String, recoveryHint: String) {
+    enum CodingKeys: String, CodingKey {
+        case code
+        case message
+        case recoveryHint
+        case refusalCode = "refusal_code"
+        case refusal
+    }
+
+    public init(
+        code: OCUErrorCode,
+        message: String,
+        recoveryHint: String,
+        refusalCode: RefusalCode? = nil,
+        refusal: RefusalDetails? = nil
+    ) {
         self.code = code
         self.message = message
         self.recoveryHint = recoveryHint
+        self.refusalCode = refusalCode ?? refusal?.refusalCode
+        self.refusal = refusal
+    }
+
+    public static func refused(
+        _ details: RefusalDetails,
+        code: OCUErrorCode = .refused
+    ) -> OCUError {
+        OCUError(
+            code: code,
+            message: details.reason,
+            recoveryHint: details.suggestion,
+            refusalCode: details.refusalCode,
+            refusal: details
+        )
     }
 
     public var errorDescription: String? {
-        "[\(code.rawValue)] \(message) (Hint: \(recoveryHint))"
+        if let rc = refusalCode {
+            return "[\(code.rawValue) | refused:\(rc.rawValue)] \(message) (Hint: \(recoveryHint))"
+        }
+        return "[\(code.rawValue)] \(message) (Hint: \(recoveryHint))"
     }
 }
 
@@ -127,6 +247,27 @@ public struct ActionOutcome: Codable, Equatable, Sendable {
     public var point: ScreenPoint?
     public var details: String?
     public var elapsedMs: Int
+    public var verificationStatus: ActionVerificationStatus?
+    public var verificationReason: String?
+    public var refusalCode: RefusalCode?
+    public var refusal: RefusalDetails?
+    public var snapshotId: String?
+    public var navEpoch: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case success
+        case action
+        case targetDescription
+        case point
+        case details
+        case elapsedMs
+        case verificationStatus = "verification_status"
+        case verificationReason = "verification_reason"
+        case refusalCode = "refusal_code"
+        case refusal
+        case snapshotId = "snapshot_id"
+        case navEpoch = "nav_epoch"
+    }
 
     public init(
         success: Bool = true,
@@ -134,7 +275,13 @@ public struct ActionOutcome: Codable, Equatable, Sendable {
         targetDescription: String,
         point: ScreenPoint? = nil,
         details: String? = nil,
-        elapsedMs: Int = 0
+        elapsedMs: Int = 0,
+        verificationStatus: ActionVerificationStatus? = nil,
+        verificationReason: String? = nil,
+        refusalCode: RefusalCode? = nil,
+        refusal: RefusalDetails? = nil,
+        snapshotId: String? = nil,
+        navEpoch: Int? = nil
     ) {
         self.success = success
         self.action = action
@@ -142,6 +289,12 @@ public struct ActionOutcome: Codable, Equatable, Sendable {
         self.point = point
         self.details = details
         self.elapsedMs = elapsedMs
+        self.verificationStatus = verificationStatus
+        self.verificationReason = verificationReason
+        self.refusalCode = refusalCode ?? refusal?.refusalCode
+        self.refusal = refusal
+        self.snapshotId = snapshotId
+        self.navEpoch = navEpoch
     }
 }
 
@@ -182,6 +335,22 @@ public struct IPCRequest: Codable, Sendable {
     public var confirm: Bool?
     /// Types even when no editable focused field can be detected.
     public var force: Bool?
+    /// Explicit snapshot version ID to validate element references against (`stale_snapshot` on mismatch).
+    public var snapshotId: String?
+    /// Incremental snapshot diff baseline (`"latest"` or an explicit `snapshot_id`).
+    public var since: String?
+    /// Expected browser navigation epoch for guarding against mid-action navigations (`nav_epoch_mismatch`).
+    public var expectedNavEpoch: Int?
+    /// TTL duration in seconds for `cux_browser` debug authorization grant (default: 1800 / 30m).
+    public var ttlSeconds: Int?
+    /// Forces CDP transport check (rejecting with auth error if unavailable/unauthorized).
+    public var requireCDP: Bool?
+    /// Stops `cux_batch` immediately if a step finishes with `suspected_noop`.
+    public var stopOnNoop: Bool?
+    /// Maximum allowed step count in `cux_batch` preflight (default: 20, hard max: 50).
+    public var maxSteps: Int?
+    /// Enables or disables the trailing single incremental diff receipt on `cux_batch` (default: true).
+    public var trailingDiff: Bool?
     public var virtualCursor: Bool?
     public var timeout: Double?
     public var outputPath: String?
@@ -224,6 +393,14 @@ public struct IPCRequest: Codable, Sendable {
         dom: Bool? = nil,
         confirm: Bool? = nil,
         force: Bool? = nil,
+        snapshotId: String? = nil,
+        since: String? = nil,
+        expectedNavEpoch: Int? = nil,
+        ttlSeconds: Int? = nil,
+        requireCDP: Bool? = nil,
+        stopOnNoop: Bool? = nil,
+        maxSteps: Int? = nil,
+        trailingDiff: Bool? = nil,
         virtualCursor: Bool? = nil,
         timeout: Double? = nil,
         outputPath: String? = nil,
@@ -265,6 +442,14 @@ public struct IPCRequest: Codable, Sendable {
         self.dom = dom
         self.confirm = confirm
         self.force = force
+        self.snapshotId = snapshotId
+        self.since = since
+        self.expectedNavEpoch = expectedNavEpoch
+        self.ttlSeconds = ttlSeconds
+        self.requireCDP = requireCDP
+        self.stopOnNoop = stopOnNoop
+        self.maxSteps = maxSteps
+        self.trailingDiff = trailingDiff
         self.virtualCursor = virtualCursor
         self.timeout = timeout
         self.outputPath = outputPath
@@ -288,6 +473,7 @@ public struct IPCResponse: Codable, Sendable {
     public var browserTabs: [BrowserTabInfo]?
     public var insights: UIOptimizationReport?
     public var streaming: StreamingSessionStatus?
+    public var refusal: RefusalDetails?
     public var error: OCUError?
 
     public init(
@@ -303,6 +489,7 @@ public struct IPCResponse: Codable, Sendable {
         browserTabs: [BrowserTabInfo]? = nil,
         insights: UIOptimizationReport? = nil,
         streaming: StreamingSessionStatus? = nil,
+        refusal: RefusalDetails? = nil,
         error: OCUError? = nil
     ) {
         self.id = id
@@ -317,6 +504,7 @@ public struct IPCResponse: Codable, Sendable {
         self.browserTabs = browserTabs
         self.insights = insights
         self.streaming = streaming
+        self.refusal = refusal ?? error?.refusal
         self.error = error
     }
 }

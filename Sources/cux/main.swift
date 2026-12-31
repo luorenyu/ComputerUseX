@@ -95,7 +95,8 @@ struct OCUCLI {
             "compact", "som", "no-ocr", "full-screen", "dedup-image", "no-dedup-image",
             "right", "middle", "double", "ax-native",
             "virtual", "physical", "submit", "enter", "clear", "no-launch",
-            "finish", "show", "new-tab", "same-tab", "no-dom", "confirm", "force", "require-focus"
+            "finish", "show", "new-tab", "same-tab", "no-dom", "confirm", "force", "require-focus",
+            "focus"
         ]
 
         var i = 0
@@ -212,6 +213,7 @@ struct OCUCLI {
                 command: "upload_file",
                 app: flags["app"],
                 text: filePath,
+                focus: boolFlags.contains("focus") || flags["focus"] == "true",
                 outputPath: filePath
             )
 
@@ -333,6 +335,7 @@ struct OCUCLI {
                 button: btn,
                 clickCount: count,
                 axNative: boolFlags.contains("ax-native"),
+                focus: boolFlags.contains("focus") || flags["focus"] == "true",
                 confirm: boolFlags.contains("confirm") ? true : nil,
                 virtualCursor: isVirtual
             )
@@ -346,6 +349,7 @@ struct OCUCLI {
                 y: Double(flags["y"] ?? ""),
                 dx: Double(flags["dx"] ?? flags["offset-x"] ?? ""),
                 dy: Double(flags["dy"] ?? flags["offset-y"] ?? ""),
+                focus: boolFlags.contains("focus") || flags["focus"] == "true",
                 virtualCursor: isVirtual
             )
 
@@ -376,6 +380,7 @@ struct OCUCLI {
                 text: textVal,
                 submit: boolFlags.contains("submit") || boolFlags.contains("enter"),
                 clearFirst: boolFlags.contains("clear"),
+                focus: boolFlags.contains("focus") || flags["focus"] == "true",
                 force: boolFlags.contains("force") ? true : nil,
                 virtualCursor: isVirtual,
                 outputPath: flags["image"] ?? flags["file"]
@@ -401,7 +406,8 @@ struct OCUCLI {
         case "press", "key":
             return IPCRequest(
                 command: "press",
-                keys: flags["keys"] ?? positional.first ?? ""
+                keys: flags["keys"] ?? positional.first ?? "",
+                focus: boolFlags.contains("focus") || flags["focus"] == "true"
             )
 
         case "scroll":
@@ -432,7 +438,8 @@ struct OCUCLI {
                 y: Double(flags["y"] ?? ""),
                 dx: scrollDx,
                 dy: scrollDy,
-                text: flags["to"]
+                text: flags["to"],
+                focus: boolFlags.contains("focus") || flags["focus"] == "true"
             )
 
         case "drag":
@@ -459,6 +466,7 @@ struct OCUCLI {
                 y: fy,
                 toX: tx,
                 toY: ty,
+                focus: boolFlags.contains("focus") || flags["focus"] == "true",
                 timeout: Double(flags["duration"] ?? "0.3")
             )
 
@@ -484,7 +492,10 @@ struct OCUCLI {
 
     static func renderHumanReadable(_ resp: IPCResponse, compact: Bool = false) {
         if !resp.ok {
-            if let err = resp.error {
+            if let refusal = resp.refusal ?? resp.error?.refusal {
+                print("🚫 [refused: \(refusal.refusalCode.rawValue)] \(refusal.reason)")
+                print("💡 Suggestion: \(refusal.suggestion)")
+            } else if let err = resp.error {
                 print("❌ [\(err.code.rawValue)] \(err.message)")
                 print("💡 Recovery Hint: \(err.recoveryHint)")
             } else {

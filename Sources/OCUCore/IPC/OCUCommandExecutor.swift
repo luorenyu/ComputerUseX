@@ -268,7 +268,8 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                     clickCount: request.clickCount ?? 1,
                     axNative: request.axNative ?? false,
                     virtualCursor: request.virtualCursor,
-                    confirm: request.confirm ?? false
+                    confirm: request.confirm ?? false,
+                    focus: request.focus ?? false
                 )
                 if let frameResult = ElementSnapshotStore.shared.computePostActionDiffFrameFirst() {
                     capturedFrameMetrics = frameResult.metrics
@@ -330,7 +331,8 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                     virtualCursor: request.virtualCursor,
                     pid: targetPid,
                     label: badgeLabel,
-                    targetRect: targetRect
+                    targetRect: targetRect,
+                    focus: request.focus ?? false
                 )
                 if targetRect != nil {
                     DispatchQueue.global().asyncAfter(deadline: .now() + 0.35) {
@@ -367,7 +369,8 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                     imagePath: imagePath,
                     virtualCursor: request.virtualCursor,
                     force: request.force ?? false,
-                    requireFocus: request.command == "type_verified"
+                    requireFocus: request.command == "type_verified",
+                    focus: request.focus ?? false
                 )
                 if let frameResult = ElementSnapshotStore.shared.computePostActionDiffFrameFirst() {
                     capturedFrameMetrics = frameResult.metrics
@@ -461,7 +464,11 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                         recoveryHint: "Provide a key or shortcut like 'enter' or 'cmd+c'."
                     )
                 }
-                var outcome = try KeyboardController.shared.pressShortcut(keys, virtualCursor: request.virtualCursor)
+                var outcome = try KeyboardController.shared.pressShortcut(
+                    keys,
+                    virtualCursor: request.virtualCursor,
+                    focus: request.focus ?? false
+                )
                 if let frameResult = ElementSnapshotStore.shared.computePostActionDiffFrameFirst() {
                     capturedFrameMetrics = frameResult.metrics
                     capturedDiff = frameResult.diff
@@ -489,7 +496,8 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                     target: request.target,
                     x: request.x,
                     y: request.y,
-                    to: request.text
+                    to: request.text,
+                    focus: request.focus ?? false
                 )
                 if let frameResult = ElementSnapshotStore.shared.computePostActionDiffFrameFirst() {
                     capturedFrameMetrics = frameResult.metrics
@@ -542,7 +550,8 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                 let outcome = try MouseController.shared.drag(
                     from: startPt,
                     to: endPt,
-                    duration: request.timeout ?? 0.30
+                    duration: request.timeout ?? 0.30,
+                    focus: request.focus ?? false
                 )
                 AuditAndSecurityGuard.shared.recordAudit(AuditRecord(
                     command: "drag",
@@ -564,7 +573,8 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                 }
                 let outcome = try AppWorkspaceController.shared.uploadFileInOpenPanel(
                     filePath: path,
-                    appName: request.app
+                    appName: request.app,
+                    focus: request.focus ?? false
                 )
                 AuditAndSecurityGuard.shared.recordAudit(AuditRecord(
                     command: "upload_file",
@@ -867,7 +877,26 @@ public final class OCUCommandExecutor: @unchecked Sendable {
             return response
         } catch let ocuErr as OCUError {
             recordErrorTelemetry(ocuErr)
-            return IPCResponse(id: request.id, ok: false, error: ocuErr)
+            let refusedOutcome: ActionOutcome? = ocuErr.refusalCode.map { rc in
+                ActionOutcome(
+                    success: false,
+                    action: request.command,
+                    targetDescription: request.target ?? request.keys ?? request.app ?? "-",
+                    details: ocuErr.message,
+                    elapsedMs: Int(Date().timeIntervalSince(cmdStart) * 1000),
+                    verificationStatus: .refused,
+                    verificationReason: ocuErr.message,
+                    refusalCode: rc,
+                    refusal: ocuErr.refusal
+                )
+            }
+            return IPCResponse(
+                id: request.id,
+                ok: false,
+                outcome: refusedOutcome,
+                refusal: ocuErr.refusal,
+                error: ocuErr
+            )
         } catch {
             let wrapped = OCUError(
                 code: .actionFailed,

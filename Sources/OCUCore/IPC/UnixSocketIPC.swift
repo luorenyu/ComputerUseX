@@ -419,12 +419,14 @@ public final class UnixSocketIPC: @unchecked Sendable {
                 request.steps = innerSteps
             }
         }
-        var daemonOnline = isDaemonReachable()
-        if preferDaemon && !daemonOnline && shouldAutoLaunchDaemon(for: request.command) {
+        let disableDaemon = ProcessInfo.processInfo.environment["CUX_NO_DAEMON"] == "1"
+        let effectivePreferDaemon = preferDaemon && !disableDaemon
+        var daemonOnline = effectivePreferDaemon ? isDaemonReachable() : false
+        if effectivePreferDaemon && !daemonOnline && shouldAutoLaunchDaemon(for: request.command) {
             daemonOnline = ensureDaemonRunningIfInstalled()
         }
 
-        if preferDaemon && daemonOnline {
+        if effectivePreferDaemon && daemonOnline {
             // Check daemon permission status
             if let daemonStatusResp = try? sendRequest(IPCRequest(command: "status")),
                let daemonStatus = daemonStatusResp.status {

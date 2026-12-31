@@ -75,22 +75,41 @@ public final class KeyboardController: @unchecked Sendable {
         return (flags, code)
     }
 
-    public func pressShortcut(_ combo: String, virtualCursor: Bool? = nil) throws -> ActionOutcome {
+    public func pressShortcut(_ combo: String, virtualCursor: Bool? = nil, focus: Bool = false) throws -> ActionOutcome {
         let startTime = Date()
         let isVirtual = virtualCursor ?? MouseController.shared.useVirtualCursorByDefault
-        if isVirtual {
-            try KillSwitchMonitor.shared.verifySafeToProceed()
-        } else {
-            try KillSwitchMonitor.shared.verifySafeToProceed()
-        }
+        try KillSwitchMonitor.shared.verifySafeToProceed()
         let (flags, keyCode) = try Self.parseShortcut(combo)
+
+        let targetPid = resolveTargetPid(forVirtualMode: isVirtual)
+        let targetCtx = MouseController.shared.lastResolvedTargetContext
+        let env = BackgroundGuard.liveEnvironment(
+            at: nil,
+            pid: targetPid,
+            windowID: targetCtx?.windowID,
+            appName: ElementSnapshotStore.shared.currentSnapshot()?.activeApp
+        )
+        if let refusal = BackgroundGuard.evaluatePress(
+            combo: combo,
+            focus: focus,
+            env: env,
+            hasTargetPid: (targetPid ?? 0) > 0
+        ) {
+            throw OCUError.refused(refusal)
+        }
 
         KillSwitchMonitor.shared.emitHUDEvent(
             .statusPill(title: "⌨️ 按键 \(combo)", subtitle: nil)
         )
 
         let userFrontmostApp = NSWorkspace.shared.frontmostApplication
-        let targetPid = resolveTargetPid(forVirtualMode: isVirtual)
+        if focus, let pid = targetPid, pid > 0,
+           let running = NSRunningApplication(processIdentifier: pid),
+           NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+            running.unhide()
+            running.activate()
+            Thread.sleep(forTimeInterval: 0.12)
+        }
         if flags == .maskCommand && keyCode == 0, let pid = targetPid, pid > 0 {
             AXScanner.shared.selectAllInFocusedElement(pid: pid)
         }
@@ -119,7 +138,8 @@ public final class KeyboardController: @unchecked Sendable {
         imagePath: String? = nil,
         virtualCursor: Bool? = nil,
         force: Bool = false,
-        requireFocus: Bool = false
+        requireFocus: Bool = false,
+        focus: Bool = false
     ) throws -> ActionOutcome {
         let startTime = Date()
         let isVirtual = virtualCursor ?? MouseController.shared.useVirtualCursorByDefault
@@ -309,7 +329,8 @@ public final class KeyboardController: @unchecked Sendable {
                 dy: dy,
                 button: .left,
                 clickCount: 1,
-                virtualCursor: isVirtual
+                virtualCursor: isVirtual,
+                focus: focus
             )
             clickedPoint = clickRes.point
             targetDesc = clickRes.targetDescription
@@ -377,6 +398,23 @@ public final class KeyboardController: @unchecked Sendable {
                         elapsedMs: ms
                     )
                 }
+            }
+        }
+
+        if !focus {
+            let env = BackgroundGuard.liveEnvironment(
+                at: clickedPoint,
+                pid: targetPid,
+                windowID: targetCtx?.windowID,
+                appName: ElementSnapshotStore.shared.currentSnapshot()?.activeApp
+            )
+            if let refusal = BackgroundGuard.evaluateTypeFallback(
+                focus: false,
+                virtualCursor: isVirtual,
+                handledByNativeOrDOM: false,
+                env: env
+            ) {
+                throw OCUError.refused(refusal)
             }
         }
 
