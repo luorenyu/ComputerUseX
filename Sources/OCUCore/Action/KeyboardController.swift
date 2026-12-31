@@ -139,7 +139,8 @@ public final class KeyboardController: @unchecked Sendable {
         virtualCursor: Bool? = nil,
         force: Bool = false,
         requireFocus: Bool = false,
-        focus: Bool = false
+        focus: Bool = false,
+        expectedSnapshotId: String? = nil
     ) throws -> ActionOutcome {
         let startTime = Date()
         let isVirtual = virtualCursor ?? MouseController.shared.useVirtualCursorByDefault
@@ -157,22 +158,31 @@ public final class KeyboardController: @unchecked Sendable {
         let hasImageAttachment = (imagePath != nil && !imagePath!.isEmpty)
 
         if requireFocus {
+            let parsedTarget = try target.map { try ElementSnapshotStore.parseElementReference($0, explicitSnapshotId: expectedSnapshotId) }
             guard isVirtual, !force, !submit, clearFirst, !hasOffset, x == nil, y == nil,
                   !hasImageAttachment, !hasNewlines, !text.isEmpty,
-                  let target, target.hasPrefix("@") else {
+                  let parsedTarget, parsedTarget.isElementRef else {
                 throw OCUError(code: .invalidArguments,
                                message: "Verified input requires an explicit native field ref, --clear, and nonempty single-line text; it never submits.",
                                recoveryHint: "Use type @eN <text> --clear --require-focus without coordinates, --submit or --force.")
             }
-            guard let field = ElementSnapshotStore.shared.currentSnapshot()?.elements.first(where: { $0.ref == target }) else {
-                throw OCUError(code: .elementStale, message: "The target ref is not in the current snapshot.",
-                               recoveryHint: "Take a fresh snapshot of the intended window; do not reuse a ref from a different screen.")
-            }
+            let resolved = try ElementSnapshotStore.shared.resolveValidatedTarget(
+                target ?? parsedTarget.raw,
+                expectedSnapshotId: expectedSnapshotId
+            )
+            let field = resolved.element
             try KillSwitchMonitor.shared.verifyAppAllowed(field.appName)
             try AXScanner.shared.replaceValueWithVerifiedFocus(of: field, text: text)
-            return ActionOutcome(action: "type(ax-verified)", targetDescription: field.ref, point: field.centerPoint,
-                                 details: "focus=verified, value=verified, submit=false",
-                                 elapsedMs: Int(Date().timeIntervalSince(startTime) * 1000))
+            return ActionOutcome(
+                action: "type(ax-verified)",
+                targetDescription: field.ref,
+                point: field.centerPoint,
+                details: "focus=verified, value=verified, submit=false",
+                elapsedMs: Int(Date().timeIntervalSince(startTime) * 1000),
+                verificationStatus: .verified,
+                verificationReason: "Target AX field focus and exact value read-back verified.",
+                snapshotId: resolved.snapshot.snapshotId
+            )
         }
 
         let restoreUserFocusIfNeeded: (Int32?) -> Void = { pid in
@@ -189,39 +199,45 @@ public final class KeyboardController: @unchecked Sendable {
 
         // DOM-backed element (from a DOM-first browser snapshot): type through the page so it receives real input events.
         if !hasImageAttachment, !text.isEmpty,
-           let targetRef = target, !targetRef.isEmpty,
-           let domEl = try? ElementSnapshotStore.shared.resolveTarget(targetRef),
-           domEl.source == .dom, let domRef = domEl.domRef {
-            do {
-                let preview = text.count > 28 ? String(text.prefix(28)) + "..." : text
-                let domOutcome = try ActionVisualChoreographer.shared.performVisualClick(
-                    at: domEl.centerPoint,
-                    targetRect: domEl.frame,
-                    targetLabel: domEl.label,
-                    statusTitle: "⌨️ [DOM输入] \"\(preview)\"",
-                    statusSubtitle: submit ? "输入后自动提交" : nil,
-                    button: .left,
-                    clickCount: 1,
-                    windowID: domEl.windowID,
-                    pid: domEl.pid,
-                    windowBounds: nil,
-                    virtualCursor: isVirtual
-                ) {
-                    try BrowserBridgeController.shared.typeIntoDOMRef(
-                        domRef, text: text, clearFirst: clearFirst, submit: submit, browser: domEl.appName
+           let targetRef = target, !targetRef.isEmpty {
+            let resolvedDOM = try ElementSnapshotStore.shared.resolveValidatedTarget(
+                targetRef,
+                expectedSnapshotId: expectedSnapshotId
+            )
+            if resolvedDOM.element.source == .dom, let domRef = resolvedDOM.element.domRef {
+                let domEl = resolvedDOM.element
+                do {
+                    let preview = text.count > 28 ? String(text.prefix(28)) + "..." : text
+                    let domOutcome = try ActionVisualChoreographer.shared.performVisualClick(
+                        at: domEl.centerPoint,
+                        targetRect: domEl.frame,
+                        targetLabel: domEl.label,
+                        statusTitle: "⌨️ [DOM输入] \"\(preview)\"",
+                        statusSubtitle: submit ? "输入后自动提交" : nil,
+                        button: .left,
+                        clickCount: 1,
+                        windowID: domEl.windowID,
+                        pid: domEl.pid,
+                        windowBounds: nil,
+                        virtualCursor: isVirtual
+                    ) {
+                        try BrowserBridgeController.shared.typeIntoDOMRef(
+                            domRef, text: text, clearFirst: clearFirst, submit: submit, browser: domEl.appName
+                        )
+                    }
+                    return ActionOutcome(
+                        action: domOutcome.action,
+                        targetDescription: "\(domEl.ref) [\(domEl.role): \(domEl.label)]",
+                        point: domEl.centerPoint,
+                        details: domOutcome.details,
+                        elapsedMs: Int(Date().timeIntervalSince(startTime) * 1000),
+                        snapshotId: resolvedDOM.snapshot.snapshotId
                     )
+                } catch let err as OCUError where err.code == .elementStale || err.code == .navEpochMismatch || err.code == .browserAuthRequired || err.code == .browserGrantExpired {
+                    throw err
+                } catch {
+                    // DOM transport unavailable: fall through to the AX / keyboard paths.
                 }
-                return ActionOutcome(
-                    action: domOutcome.action,
-                    targetDescription: "\(domEl.ref) [\(domEl.role): \(domEl.label)]",
-                    point: domEl.centerPoint,
-                    details: domOutcome.details,
-                    elapsedMs: Int(Date().timeIntervalSince(startTime) * 1000)
-                )
-            } catch let err as OCUError where err.code == .elementStale {
-                throw err
-            } catch {
-                // DOM transport unavailable: fall through to the AX / keyboard paths.
             }
         }
 
@@ -233,7 +249,7 @@ public final class KeyboardController: @unchecked Sendable {
         var attemptedNativeAXForTarget = false
         if isVirtual && !hasOffset && !text.hasPrefix("@") && !hasImageAttachment && !text.isEmpty,
            let targetRef = target, !targetRef.isEmpty,
-           let el = try? ElementSnapshotStore.shared.resolveTarget(targetRef),
+           let el = try? ElementSnapshotStore.shared.resolveTarget(targetRef, expectedSnapshotId: expectedSnapshotId),
            el.source == .ax,
            !(BrowserBridgeController.shared.isBrowserApp(el.appName, pid: el.pid) && el.role == "textarea") {
             let winCtx = SyntheticFocusEnforcer.shared.resolveTargetWindow(
@@ -330,7 +346,8 @@ public final class KeyboardController: @unchecked Sendable {
                 button: .left,
                 clickCount: 1,
                 virtualCursor: isVirtual,
-                focus: focus
+                focus: focus,
+                expectedSnapshotId: expectedSnapshotId
             )
             clickedPoint = clickRes.point
             targetDesc = clickRes.targetDescription
@@ -428,7 +445,7 @@ public final class KeyboardController: @unchecked Sendable {
             // Re-assert Accessibility focus on the target text field AFTER enforceBackgroundFocus so AppKitDefined
             // subtype 1/4 never resets focus back to an outer container before keystrokes arrive!
             if let tRef = target, !tRef.isEmpty,
-               let el = try? ElementSnapshotStore.shared.resolveTarget(tRef),
+               let el = try? ElementSnapshotStore.shared.resolveTarget(tRef, expectedSnapshotId: expectedSnapshotId),
                el.source == .ax {
                 _ = AXScanner.shared.performNativePress(ref: el.ref)
             } else if let pt = clickedPoint {

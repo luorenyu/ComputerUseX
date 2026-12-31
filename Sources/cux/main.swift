@@ -96,7 +96,7 @@ struct OCUCLI {
             "right", "middle", "double", "ax-native",
             "virtual", "physical", "submit", "enter", "clear", "no-launch",
             "finish", "show", "new-tab", "same-tab", "no-dom", "confirm", "force", "require-focus",
-            "focus"
+            "focus", "diff"
         ]
 
         var i = 0
@@ -187,6 +187,7 @@ struct OCUCLI {
                 windowOnly: windowOnly,
                 dedupImage: dedupImg,
                 dom: boolFlags.contains("no-dom") ? false : nil,
+                since: flags["since"] ?? (boolFlags.contains("diff") ? "latest" : nil),
                 outputPath: flags["output"] ?? flags["out"],
                 agentName: flags["agent"],
                 modelName: flags["model"]
@@ -223,7 +224,8 @@ struct OCUCLI {
             return IPCRequest(
                 command: "secondary_action",
                 target: targetRef,
-                text: actionName
+                text: actionName,
+                snapshotId: flags["snapshot-id"]
             )
 
         case "install-mcp":
@@ -337,6 +339,7 @@ struct OCUCLI {
                 axNative: boolFlags.contains("ax-native"),
                 focus: boolFlags.contains("focus") || flags["focus"] == "true",
                 confirm: boolFlags.contains("confirm") ? true : nil,
+                snapshotId: flags["snapshot-id"],
                 virtualCursor: isVirtual
             )
 
@@ -350,6 +353,7 @@ struct OCUCLI {
                 dx: Double(flags["dx"] ?? flags["offset-x"] ?? ""),
                 dy: Double(flags["dy"] ?? flags["offset-y"] ?? ""),
                 focus: boolFlags.contains("focus") || flags["focus"] == "true",
+                snapshotId: flags["snapshot-id"],
                 virtualCursor: isVirtual
             )
 
@@ -382,6 +386,7 @@ struct OCUCLI {
                 clearFirst: boolFlags.contains("clear"),
                 focus: boolFlags.contains("focus") || flags["focus"] == "true",
                 force: boolFlags.contains("force") ? true : nil,
+                snapshotId: flags["snapshot-id"],
                 virtualCursor: isVirtual,
                 outputPath: flags["image"] ?? flags["file"]
             )
@@ -439,7 +444,8 @@ struct OCUCLI {
                 dx: scrollDx,
                 dy: scrollDy,
                 text: flags["to"],
-                focus: boolFlags.contains("focus") || flags["focus"] == "true"
+                focus: boolFlags.contains("focus") || flags["focus"] == "true",
+                snapshotId: flags["snapshot-id"]
             )
 
         case "drag":
@@ -467,6 +473,7 @@ struct OCUCLI {
                 toX: tx,
                 toY: ty,
                 focus: boolFlags.contains("focus") || flags["focus"] == "true",
+                snapshotId: flags["snapshot-id"],
                 timeout: Double(flags["duration"] ?? "0.3")
             )
 
@@ -549,7 +556,9 @@ struct OCUCLI {
             }
         }
 
-        if let snap = resp.snapshot {
+        if let diff = resp.snapshotDiff {
+            print(diff.formatCompact())
+        } else if let snap = resp.snapshot {
             if compact {
                 print(snap.formatCompact())
             } else {
@@ -579,9 +588,13 @@ struct OCUCLI {
 
         if let outcome = resp.outcome {
             let ptStr = outcome.point.map { " @ (\($0.x), \($0.y))" } ?? ""
-            print("✅ [\(outcome.action)] \(outcome.targetDescription)\(ptStr) (\(outcome.elapsedMs)ms)")
+            let verifyStr = outcome.verificationStatus.map { " [\($0.rawValue)]" } ?? ""
+            print("✅ [\(outcome.action)]\(verifyStr) \(outcome.targetDescription)\(ptStr) (\(outcome.elapsedMs)ms)")
             if let details = outcome.details {
                 print("   Details: \(details)")
+            }
+            if let vr = outcome.verificationReason {
+                print("   Verification: \(vr)")
             }
         }
     }

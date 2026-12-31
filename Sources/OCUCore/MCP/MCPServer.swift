@@ -134,7 +134,12 @@ public final class MCPServer: @unchecked Sendable {
 
         var contentBlocks: [[String: Any]] = []
 
-        if let snap = resp.snapshot {
+        if let diff = resp.snapshotDiff, req.since != nil {
+            contentBlocks.append([
+                "type": "text",
+                "text": diff.formatCompact()
+            ])
+        } else if let snap = resp.snapshot {
             let useCompact = req.compact ?? true
             if useCompact {
                 contentBlocks.append([
@@ -235,6 +240,7 @@ public final class MCPServer: @unchecked Sendable {
                 windowOnly: arguments["window_only"] as? Bool ?? true,
                 dedupImage: arguments["dedup_image"] as? Bool ?? true,
                 dom: arguments["dom"] as? Bool,
+                since: arguments["since"] as? String,
                 outputPath: arguments["output"] as? String,
                 agentName: arguments["agent"] as? String,
                 modelName: arguments["model"] as? String
@@ -287,7 +293,8 @@ public final class MCPServer: @unchecked Sendable {
             return IPCRequest(
                 command: "secondary_action",
                 target: arguments["target"] as? String,
-                text: arguments["action"] as? String ?? "AXShowMenu"
+                text: arguments["action"] as? String ?? "AXShowMenu",
+                snapshotId: arguments["snapshot_id"] as? String
             )
         case "cux_click":
             let btnStr = (arguments["button"] as? String)?.lowercased() ?? "left"
@@ -302,7 +309,8 @@ public final class MCPServer: @unchecked Sendable {
                 clickCount: intVal(arguments["count"]) ?? 1,
                 axNative: arguments["ax_native"] as? Bool ?? false,
                 focus: arguments["focus"] as? Bool ?? false,
-                confirm: arguments["confirm"] as? Bool
+                confirm: arguments["confirm"] as? Bool,
+                snapshotId: arguments["snapshot_id"] as? String
             )
         case "cux_move":
             return IPCRequest(
@@ -312,7 +320,8 @@ public final class MCPServer: @unchecked Sendable {
                 y: doubleVal(arguments["y"]),
                 dx: doubleVal(arguments["dx"]),
                 dy: doubleVal(arguments["dy"]),
-                focus: arguments["focus"] as? Bool ?? false
+                focus: arguments["focus"] as? Bool ?? false,
+                snapshotId: arguments["snapshot_id"] as? String
             )
         case "cux_type":
             return IPCRequest(
@@ -328,6 +337,7 @@ public final class MCPServer: @unchecked Sendable {
                 clearFirst: arguments["clear"] as? Bool ?? false,
                 focus: arguments["focus"] as? Bool ?? false,
                 force: arguments["force"] as? Bool,
+                snapshotId: arguments["snapshot_id"] as? String,
                 outputPath: (arguments["image"] as? String) ?? (arguments["file"] as? String)
             )
         case "cux_batch":
@@ -354,7 +364,8 @@ public final class MCPServer: @unchecked Sendable {
                 dx: doubleVal(arguments["dx"]) ?? 0,
                 dy: doubleVal(arguments["dy"]) ?? -240,
                 text: arguments["to"] as? String,
-                focus: arguments["focus"] as? Bool ?? false
+                focus: arguments["focus"] as? Bool ?? false,
+                snapshotId: arguments["snapshot_id"] as? String
             )
         case "cux_drag":
             return IPCRequest(
@@ -366,6 +377,7 @@ public final class MCPServer: @unchecked Sendable {
                 toX: doubleVal(arguments["to_x"]),
                 toY: doubleVal(arguments["to_y"]),
                 focus: arguments["focus"] as? Bool ?? false,
+                snapshotId: arguments["snapshot_id"] as? String,
                 timeout: doubleVal(arguments["duration"])
             )
         case "cux_wait":
@@ -481,6 +493,7 @@ public final class MCPServer: @unchecked Sendable {
                         "ocr": ["type": "boolean", "description": "Include Apple Vision OCR text detection for canvas/custom UI elements (default: true)"],
                         "dom": ["type": "boolean", "description": "For browser apps, read the page DOM as a text snapshot (no screenshot/OCR, default: true). Set false to force AX + OCR."],
                         "som": ["type": "boolean", "description": "Return a Set-of-Marks (SoM) annotated screenshot with @eX badges and coordinate rulers (default: false)"],
+                        "since": ["type": "string", "description": "Return incremental diff relative to 'latest' or an explicit snapshot_id (e.g. 's3')"],
                         "output": ["type": "string", "description": "Optional file path to save the screenshot PNG"]
                     ]
                 ]
@@ -519,8 +532,9 @@ public final class MCPServer: @unchecked Sendable {
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "target": ["type": "string", "description": "Element reference like '@e1'"],
-                        "action": ["type": "string", "description": "AX action name (default: 'AXShowMenu')"]
+                        "target": ["type": "string", "description": "Element reference like '@e1' or versioned 's3:@e1'"],
+                        "action": ["type": "string", "description": "AX action name (default: 'AXShowMenu')"],
+                        "snapshot_id": ["type": "string", "description": "Optional snapshot version ID to verify against before acting"]
                     ],
                     "required": ["target"]
                 ]
@@ -531,7 +545,8 @@ public final class MCPServer: @unchecked Sendable {
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "target": ["type": "string", "description": "Element reference like '@e1' or visible text label"],
+                        "target": ["type": "string", "description": "Element reference like '@e1', versioned 's3:@e1', or visible text label"],
+                        "snapshot_id": ["type": "string", "description": "Optional snapshot version ID to validate target freshness (rejects stale_snapshot on mismatch)"],
                         "x": ["type": "number", "description": "Screen X coordinate (if target is not specified)"],
                         "y": ["type": "number", "description": "Screen Y coordinate (if target is not specified)"],
                         "dx": ["type": "number", "description": "Relative X offset in points from target anchor (e.g. -150 to click left of @e37)"],
@@ -567,7 +582,8 @@ public final class MCPServer: @unchecked Sendable {
                     "properties": [
                         "text": ["type": "string", "description": "Text content to type (newlines automatically use Shift+Enter)"],
                         "image": ["type": "string", "description": "Optional local image file path (PNG/JPG) to paste into the input box via native Paste menu item"],
-                        "target": ["type": "string", "description": "Optional element reference (@e1) to click before typing"],
+                        "target": ["type": "string", "description": "Optional element reference (@e1 or s3:@e1) to click before typing"],
+                        "snapshot_id": ["type": "string", "description": "Optional snapshot version ID to validate target freshness"],
                         "x": ["type": "number", "description": "Optional X coordinate to click before typing"],
                         "y": ["type": "number", "description": "Optional Y coordinate to click before typing"],
                         "dx": ["type": "number", "description": "Optional relative X offset from target to click before typing"],
@@ -615,7 +631,8 @@ public final class MCPServer: @unchecked Sendable {
                     "properties": [
                         "dy": ["type": "number", "description": "Vertical scroll delta in pixels (negative scrolls down, positive scrolls up)"],
                         "dx": ["type": "number", "description": "Horizontal scroll delta in pixels (default: 0)"],
-                        "target": ["type": "string", "description": "Optional element reference (@e1) to hover before scrolling"],
+                        "target": ["type": "string", "description": "Optional element reference (@e1 or s3:@e1) to hover before scrolling"],
+                        "snapshot_id": ["type": "string", "description": "Optional snapshot version ID to validate target freshness"],
                         "x": ["type": "number", "description": "Optional X coordinate to hover before scrolling"],
                         "y": ["type": "number", "description": "Optional Y coordinate to hover before scrolling"],
                         "to": ["type": "string", "enum": ["top", "bottom"], "description": "Jump to the top or bottom of the page/view (overrides dx/dy)"],
@@ -629,8 +646,9 @@ public final class MCPServer: @unchecked Sendable {
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "from": ["type": "string", "description": "Start element reference (@e1)"],
-                        "to": ["type": "string", "description": "Destination element reference (@e2)"],
+                        "from": ["type": "string", "description": "Start element reference (@e1 or s3:@e1)"],
+                        "to": ["type": "string", "description": "Destination element reference (@e2 or s3:@e2)"],
+                        "snapshot_id": ["type": "string", "description": "Optional snapshot version ID to validate target freshness"],
                         "from_x": ["type": "number", "description": "Start X coordinate"],
                         "from_y": ["type": "number", "description": "Start Y coordinate"],
                         "to_x": ["type": "number", "description": "Destination X coordinate"],

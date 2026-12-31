@@ -466,6 +466,7 @@ public struct IPCResponse: Codable, Sendable {
     public var status: PermissionStatus?
     public var apps: [AppInfo]?
     public var snapshot: SnapshotResult?
+    public var snapshotDiff: SnapshotDiffResult?
     public var outcome: ActionOutcome?
     public var batchOutcomes: [ActionOutcome]?
     public var bill: UsageSessionBill?
@@ -482,6 +483,7 @@ public struct IPCResponse: Codable, Sendable {
         status: PermissionStatus? = nil,
         apps: [AppInfo]? = nil,
         snapshot: SnapshotResult? = nil,
+        snapshotDiff: SnapshotDiffResult? = nil,
         outcome: ActionOutcome? = nil,
         batchOutcomes: [ActionOutcome]? = nil,
         bill: UsageSessionBill? = nil,
@@ -497,6 +499,7 @@ public struct IPCResponse: Codable, Sendable {
         self.status = status
         self.apps = apps
         self.snapshot = snapshot
+        self.snapshotDiff = snapshotDiff
         self.outcome = outcome
         self.batchOutcomes = batchOutcomes
         self.bill = bill

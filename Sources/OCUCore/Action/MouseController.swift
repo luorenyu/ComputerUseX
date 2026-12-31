@@ -296,7 +296,8 @@ public final class MouseController: @unchecked Sendable {
         axNative: Bool = false,
         virtualCursor: Bool? = nil,
         confirm: Bool = false,
-        focus: Bool = false
+        focus: Bool = false,
+        expectedSnapshotId: String? = nil
     ) throws -> ActionOutcome {
         let startTime = Date()
         let actionGeneration = UserInputArbitrator.shared.beginAgentAction()
@@ -309,6 +310,7 @@ public final class MouseController: @unchecked Sendable {
         }
 
         var resolvedElement: UIElementRef? = nil
+        var resolvedSnapshotId: String? = expectedSnapshotId
         var targetPoint: ScreenPoint
         let targetDesc: String
         let offsetX = dx ?? 0
@@ -316,7 +318,12 @@ public final class MouseController: @unchecked Sendable {
         let hasOffset = (abs(offsetX) > 0.1 || abs(offsetY) > 0.1)
 
         if let targetRef = target, !targetRef.isEmpty {
-            let el = try ElementSnapshotStore.shared.resolveTarget(targetRef)
+            let resolved = try ElementSnapshotStore.shared.resolveValidatedTarget(
+                targetRef,
+                expectedSnapshotId: expectedSnapshotId
+            )
+            let el = resolved.element
+            resolvedSnapshotId = resolved.snapshot.snapshotId
             try KillSwitchMonitor.shared.verifyAppAllowed(el.appName)
             if !confirm, Self.destructiveGuardEnabled, Self.isDestructiveLabel(el.label) {
                 let refusal = RefusalDetails(
@@ -445,7 +452,8 @@ public final class MouseController: @unchecked Sendable {
                         targetDescription: targetDesc,
                         point: targetPoint,
                         details: domOutcome.details,
-                        elapsedMs: Int(Date().timeIntervalSince(startTime) * 1000)
+                        elapsedMs: Int(Date().timeIntervalSince(startTime) * 1000),
+                        snapshotId: resolvedSnapshotId
                     )
                 } catch let err as OCUError where err.code == .elementStale {
                     throw err
@@ -471,7 +479,8 @@ public final class MouseController: @unchecked Sendable {
                         targetDescription: targetDesc,
                         point: targetPoint,
                         details: "Triggered native kAXPressAction (background=\(isBackgroundWindow))",
-                        elapsedMs: ms
+                        elapsedMs: ms,
+                        snapshotId: resolvedSnapshotId
                     )
                 }
             }
@@ -550,7 +559,8 @@ public final class MouseController: @unchecked Sendable {
                     targetDescription: targetDesc,
                     point: targetPoint,
                     details: detailParts.joined(separator: ", "),
-                    elapsedMs: ms
+                    elapsedMs: ms,
+                    snapshotId: resolvedSnapshotId
                 )
             }
 
@@ -873,7 +883,8 @@ public final class MouseController: @unchecked Sendable {
         x: Double? = nil,
         y: Double? = nil,
         to destination: String? = nil,
-        focus: Bool = false
+        focus: Bool = false,
+        expectedSnapshotId: String? = nil
     ) throws -> ActionOutcome {
         let startTime = Date()
         let actionGeneration = UserInputArbitrator.shared.beginAgentAction()
@@ -885,7 +896,7 @@ public final class MouseController: @unchecked Sendable {
         var preferredPid: Int32? = nil
         var preferredApp: String? = nil
         if let targetRef = target, !targetRef.isEmpty {
-            let el = try ElementSnapshotStore.shared.resolveTarget(targetRef)
+            let el = try ElementSnapshotStore.shared.resolveTarget(targetRef, expectedSnapshotId: expectedSnapshotId)
             targetElement = el
             targetPoint = el.centerPoint
             preferredPid = el.pid

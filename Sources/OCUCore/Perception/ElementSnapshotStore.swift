@@ -9,20 +9,68 @@ import AppKit
 import CoreGraphics
 import ApplicationServices
 
+public struct LiveWindowState: Sendable, Equatable {
+    public var exists: Bool
+    public var pid: Int32?
+    public var appName: String?
+    public var windowID: UInt32?
+    public var windowTitle: String?
+    public var sheetCount: Int
+
+    public init(
+        exists: Bool,
+        pid: Int32? = nil,
+        appName: String? = nil,
+        windowID: UInt32? = nil,
+        windowTitle: String? = nil,
+        sheetCount: Int = 0
+    ) {
+        self.exists = exists
+        self.pid = pid
+        self.appName = appName
+        self.windowID = windowID
+        self.windowTitle = windowTitle
+        self.sheetCount = sheetCount
+    }
+}
+
+private struct PersistedSnapshotHistory: Codable {
+    var nextSequence: Int
+    var snapshots: [SnapshotResult]
+}
+
 public final class ElementSnapshotStore: @unchecked Sendable {
     public static let shared = ElementSnapshotStore()
+    public static let maxHistoryCount = 20
 
     private let lock = NSLock()
+    private let customStorageDirectory: URL?
     private var latestSnapshot: SnapshotResult?
     private var snapshotsByPid: [Int32: SnapshotResult] = [:]
+    private var snapshotHistory: [SnapshotResult] = []
+    private var nextSnapshotSeq: Int = 1
     private var lastImageHash: UInt64 = 0
     private var lastImageSnapshotId: String? = nil
     private var lastImagePid: Int32 = 0
     private var lastMetrics: PerceptionMetrics? = nil
 
+    /// Optional injectable window-state inspector for unit tests verifying `stale_snapshot` on closed/switched windows.
+    public var liveWindowInspector: ((Int32, UInt32?) -> LiveWindowState?)? = nil
+
+    /// Default snapshot age limit before bare/versioned refs are rejected as `stale_snapshot` (env: `CUX_SNAPSHOT_TTL_SECONDS`).
+    public static var defaultTTLSeconds: TimeInterval {
+        if let raw = ProcessInfo.processInfo.environment["CUX_SNAPSHOT_TTL_SECONDS"],
+           let secs = TimeInterval(raw), secs > 0 {
+            return secs
+        }
+        return 300.0
+    }
+
     public var cacheDirectory: URL {
         let dir: URL
-        if let custom = ProcessInfo.processInfo.environment["CUX_HOME_DIR"], !custom.isEmpty {
+        if let customDir = customStorageDirectory {
+            dir = customDir
+        } else if let custom = ProcessInfo.processInfo.environment["CUX_HOME_DIR"], !custom.isEmpty {
             dir = URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true)
         } else {
             dir = FileManager.default.homeDirectoryForCurrentUser
@@ -36,8 +84,37 @@ public final class ElementSnapshotStore: @unchecked Sendable {
         cacheDirectory.appendingPathComponent("last_snapshot.json")
     }
 
-    private init() {
+    public var historyFileURL: URL {
+        cacheDirectory.appendingPathComponent("snapshot_history.json")
+    }
+
+    public init(storageDirectory: URL? = nil) {
+        self.customStorageDirectory = storageDirectory
         loadFromDiskIfNeeded()
+    }
+
+    public func allocateNextSnapshotVersion() -> (id: String, version: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        let seq = max(1, nextSnapshotSeq)
+        nextSnapshotSeq = seq + 1
+        return ("s\(seq)", seq)
+    }
+
+    public func resetForTesting() {
+        lock.lock()
+        latestSnapshot = nil
+        snapshotsByPid.removeAll()
+        snapshotHistory.removeAll()
+        nextSnapshotSeq = 1
+        lastImageHash = 0
+        lastImageSnapshotId = nil
+        lastImagePid = 0
+        lastMetrics = nil
+        liveWindowInspector = nil
+        lock.unlock()
+        try? FileManager.default.removeItem(at: snapshotFileURL)
+        try? FileManager.default.removeItem(at: historyFileURL)
     }
 
     public func captureSnapshot(
@@ -239,7 +316,9 @@ public final class ElementSnapshotStore: @unchecked Sendable {
         var computedHashHex: String? = nil
         var isDeduplicated: Bool = false
         var unchangedSinceId: String? = nil
-        let newSnapshotId = String(UUID().uuidString.prefix(8)).lowercased()
+        let allocated = allocateNextSnapshotVersion()
+        let newSnapshotId = allocated.id
+        let newSnapshotVersion = allocated.version
 
         if let img = capturedImage {
             let dHash = ImagePerceptualHasher.computeDHash(img)
@@ -291,6 +370,7 @@ public final class ElementSnapshotStore: @unchecked Sendable {
 
         let snapshot = SnapshotResult(
             snapshotId: newSnapshotId,
+            snapshotVersion: newSnapshotVersion,
             activeApp: axScan.appName,
             activePid: axScan.pid,
             windowID: axScan.windowID,
@@ -345,18 +425,60 @@ public final class ElementSnapshotStore: @unchecked Sendable {
     }
 
     public func saveSnapshot(_ snapshot: SnapshotResult) {
+        var diskCopy = snapshot
+        diskCopy.imageBase64 = nil
+
         lock.lock()
         latestSnapshot = snapshot
         if snapshot.activePid > 0 {
             snapshotsByPid[snapshot.activePid] = snapshot
         }
+        if let v = snapshot.snapshotVersion, v >= nextSnapshotSeq {
+            nextSnapshotSeq = v + 1
+        } else if snapshot.snapshotId.hasPrefix("s"),
+                  let parsed = Int(snapshot.snapshotId.dropFirst()),
+                  parsed >= nextSnapshotSeq {
+            nextSnapshotSeq = parsed + 1
+        }
+        if let existingIdx = snapshotHistory.firstIndex(where: { $0.snapshotId == snapshot.snapshotId }) {
+            snapshotHistory[existingIdx] = diskCopy
+        } else {
+            snapshotHistory.append(diskCopy)
+            if snapshotHistory.count > Self.maxHistoryCount {
+                snapshotHistory.removeFirst(snapshotHistory.count - Self.maxHistoryCount)
+            }
+        }
+        let persistedHistory = PersistedSnapshotHistory(
+            nextSequence: nextSnapshotSeq,
+            snapshots: snapshotHistory
+        )
         lock.unlock()
 
-        var diskCopy = snapshot
-        diskCopy.imageBase64 = nil
         if let data = try? JSONEncoder().encode(diskCopy) {
             try? data.write(to: snapshotFileURL, options: .atomic)
         }
+        if let hData = try? JSONEncoder().encode(persistedHistory) {
+            try? hData.write(to: historyFileURL, options: .atomic)
+        }
+    }
+
+    public func snapshot(byId id: String) -> SnapshotResult? {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        lock.lock()
+        if snapshotHistory.isEmpty && latestSnapshot == nil {
+            lock.unlock()
+            loadFromDiskIfNeeded()
+            lock.lock()
+        }
+        defer { lock.unlock() }
+        if let found = snapshotHistory.last(where: { $0.snapshotId.lowercased() == trimmed.lowercased() }) {
+            return found
+        }
+        if let latest = latestSnapshot, latest.snapshotId.lowercased() == trimmed.lowercased() {
+            return latest
+        }
+        return nil
     }
 
     public func snapshot(forPid pid: Int32) -> SnapshotResult? {
@@ -364,6 +486,149 @@ public final class ElementSnapshotStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return snapshotsByPid[pid]
+    }
+
+    public func previousSnapshot(before current: SnapshotResult, matchingSince since: String) throws -> SnapshotResult? {
+        let trimmed = since.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.lowercased() == "latest" {
+            lock.lock()
+            let history = snapshotHistory
+            lock.unlock()
+            let candidates = history.filter { $0.snapshotId != current.snapshotId }
+            if let sameWin = candidates.last(where: {
+                $0.activeApp.lowercased() == current.activeApp.lowercased() &&
+                ($0.windowID == current.windowID || $0.windowID == nil || current.windowID == nil)
+            }) {
+                return sameWin
+            }
+            if let sameApp = candidates.last(where: {
+                $0.activeApp.lowercased() == current.activeApp.lowercased()
+            }) {
+                return sameApp
+            }
+            return candidates.last
+        }
+        guard let found = snapshot(byId: trimmed) else {
+            let refusal = RefusalDetails(
+                refusalCode: .staleSnapshot,
+                reason: "Requested diff baseline snapshot '\(trimmed)' was not found in history.",
+                suggestion: "Run cux_snapshot without 'since' to establish a fresh baseline, or pass since: \"latest\".",
+                requiresFocus: false,
+                snapshotId: current.snapshotId,
+                expectedSnapshotId: trimmed
+            )
+            throw OCUError.refused(refusal, code: .staleSnapshot)
+        }
+        return found
+    }
+
+    /// Computes a compact incremental diff between `base` and `current` snapshots using stable semantic matching.
+    public static func computeIncrementalDiff(from base: SnapshotResult, to current: SnapshotResult) -> SnapshotDiffResult {
+        func makeKeyCounts(_ elements: [UIElementRef]) -> [(key: String, el: UIElementRef)] {
+            var seen: [String: Int] = [:]
+            return elements.map { el in
+                if el.source == .dom, let domRef = el.domRef, !domRef.isEmpty {
+                    return ("dom:\(domRef)", el)
+                }
+                let semantic = "\(el.source.rawValue)|\(el.role.lowercased())|\(el.label.trimmingCharacters(in: .whitespacesAndNewlines))"
+                let occ = seen[semantic, default: 0]
+                seen[semantic] = occ + 1
+                return ("\(semantic)#\(occ)", el)
+            }
+        }
+
+        let baseKeyed = makeKeyCounts(base.elements)
+        let currKeyed = makeKeyCounts(current.elements)
+        let baseMap = Dictionary(uniqueKeysWithValues: baseKeyed)
+        let currMap = Dictionary(uniqueKeysWithValues: currKeyed)
+
+        var added: [SnapshotElementChange] = []
+        var removed: [SnapshotElementChange] = []
+        var changed: [SnapshotElementChange] = []
+        var unchangedCount = 0
+
+        for (key, currEl) in currKeyed {
+            guard let prevEl = baseMap[key] else {
+                added.append(SnapshotElementChange(
+                    ref: currEl.ref,
+                    source: currEl.source.rawValue,
+                    role: currEl.role,
+                    label: currEl.label,
+                    value: currEl.value,
+                    centerX: Int(currEl.centerPoint.x.rounded()),
+                    centerY: Int(currEl.centerPoint.y.rounded())
+                ))
+                continue
+            }
+            var deltas: [String] = []
+            if (prevEl.value ?? "") != (currEl.value ?? "") { deltas.append("value") }
+            if prevEl.focused != currEl.focused { deltas.append("focused") }
+            if prevEl.enabled != currEl.enabled { deltas.append("enabled") }
+            if prevEl.label != currEl.label { deltas.append("label") }
+            let dx = abs(prevEl.centerPoint.x - currEl.centerPoint.x)
+            let dy = abs(prevEl.centerPoint.y - currEl.centerPoint.y)
+            if dx > 4.0 || dy > 4.0 { deltas.append("frame") }
+
+            if deltas.isEmpty {
+                unchangedCount += 1
+            } else {
+                changed.append(SnapshotElementChange(
+                    ref: currEl.ref,
+                    previousRef: prevEl.ref,
+                    source: currEl.source.rawValue,
+                    role: currEl.role,
+                    label: currEl.label,
+                    previousLabel: prevEl.label != currEl.label ? prevEl.label : nil,
+                    value: currEl.value,
+                    previousValue: prevEl.value != currEl.value ? prevEl.value : nil,
+                    centerX: Int(currEl.centerPoint.x.rounded()),
+                    centerY: Int(currEl.centerPoint.y.rounded()),
+                    changedFields: deltas
+                ))
+            }
+        }
+
+        for (key, prevEl) in baseKeyed where currMap[key] == nil {
+            removed.append(SnapshotElementChange(
+                ref: prevEl.ref,
+                source: prevEl.source.rawValue,
+                role: prevEl.role,
+                label: prevEl.label,
+                value: prevEl.value,
+                centerX: Int(prevEl.centerPoint.x.rounded()),
+                centerY: Int(prevEl.centerPoint.y.rounded())
+            ))
+        }
+
+        let modalRoles: Set<String> = ["sheet", "dialog", "alert", "systemdialog"]
+        let modalHits = added.filter { ch in
+            let r = ch.role.lowercased()
+            let l = ch.label.lowercased()
+            return modalRoles.contains(r) || r.contains("sheet") || r.contains("alert") ||
+                   l.contains("确定") && l.contains("取消")
+        }
+        let modalDetected = !modalHits.isEmpty
+        let modalSummary = modalHits.first.map { "\($0.role): \($0.label)" }
+
+        let titleChanged = (base.windowTitle ?? "") != (current.windowTitle ?? "")
+        return SnapshotDiffResult(
+            baseSnapshotId: base.snapshotId,
+            currentSnapshotId: current.snapshotId,
+            appName: current.activeApp,
+            windowID: current.windowID,
+            windowTitleBefore: base.windowTitle,
+            windowTitleAfter: current.windowTitle,
+            windowTitleChanged: titleChanged,
+            pageURLBefore: base.pageURL,
+            pageURLAfter: current.pageURL,
+            added: added,
+            removed: removed,
+            changed: changed,
+            unchangedCount: unchangedCount,
+            modalOrAlertDetected: modalDetected,
+            modalSummary: modalSummary
+        )
     }
 
     public func latestPerceptionMetrics() -> PerceptionMetrics? {
@@ -385,39 +650,299 @@ public final class ElementSnapshotStore: @unchecked Sendable {
         return latestSnapshot
     }
 
-    public func resolveTarget(_ target: String) throws -> UIElementRef {
-        let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+    /// Parses versioned refs (`s12:@e3`, `ab12cd34:@e3`), bare refs (`@e3`), or label queries.
+    public static func parseElementReference(_ raw: String, explicitSnapshotId: String? = nil) throws -> ParsedElementRef {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicit = explicitSnapshotId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanExplicit = (explicit?.isEmpty == false) ? explicit : nil
+
+        if let colonRange = trimmed.range(of: ":@") {
+            let snapPart = String(trimmed[..<colonRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let refPart = String(trimmed[trimmed.index(after: colonRange.lowerBound)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !snapPart.isEmpty && refPart.lowercased().hasPrefix("@e") {
+                if let exp = cleanExplicit, exp.lowercased() != snapPart.lowercased() {
+                    let refusal = RefusalDetails(
+                        refusalCode: .staleSnapshot,
+                        reason: "Conflicting snapshot IDs: target '\(trimmed)' specifies '\(snapPart)' while snapshot_id parameter specifies '\(exp)'.",
+                        suggestion: "Use a single consistent snapshot version ID from the latest cux_snapshot.",
+                        requiresFocus: false,
+                        snapshotId: snapPart,
+                        expectedSnapshotId: exp
+                    )
+                    throw OCUError.refused(refusal, code: .staleSnapshot)
+                }
+                return ParsedElementRef(snapshotId: snapPart, ref: refPart.lowercased(), isElementRef: true, raw: trimmed)
+            }
+        }
+
+        let lower = trimmed.lowercased()
+        let isBareRef = lower.range(of: #"^@e\d+$"#, options: .regularExpression) != nil
+        return ParsedElementRef(
+            snapshotId: cleanExplicit,
+            ref: isBareRef ? lower : trimmed,
+            isElementRef: isBareRef,
+            raw: trimmed
+        )
+    }
+
+    private func isSnapshotSuperseded(_ snap: SnapshotResult) -> SnapshotResult? {
+        lock.lock()
+        let history = snapshotHistory
+        lock.unlock()
+        guard let idx = history.lastIndex(where: { $0.snapshotId == snap.snapshotId }) else {
+            return nil
+        }
+        let newer = history.suffix(from: idx + 1)
+        if let wid = snap.windowID, wid > 0 {
+            if let hit = newer.last(where: { $0.windowID == wid }) {
+                return hit
+            }
+        }
+        if snap.activePid > 0 {
+            if let hit = newer.last(where: { $0.activePid == snap.activePid && ($0.windowID == snap.windowID || $0.windowID == nil || snap.windowID == nil) }) {
+                return hit
+            }
+        }
+        if let hit = newer.last(where: { $0.activeApp.lowercased() == snap.activeApp.lowercased() && ($0.windowID == snap.windowID || $0.windowID == nil || snap.windowID == nil) }) {
+            return hit
+        }
+        return nil
+    }
+
+    private func parseTimestamp(_ raw: String) -> Date? {
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = isoFrac.date(from: raw) { return d }
+        let iso = ISO8601DateFormatter()
+        return iso.date(from: raw)
+    }
+
+    private func validateSnapshotFreshnessAndScope(
+        _ snap: SnapshotResult,
+        requestedSnapshotId: String?,
+        expectedApp: String?,
+        expectedWindowID: UInt32?,
+        maxAgeSeconds: TimeInterval?,
+        now: Date
+    ) throws {
+        if let expApp = expectedApp, !expApp.isEmpty,
+           !snap.activeApp.lowercased().contains(expApp.lowercased()) &&
+           !expApp.lowercased().contains(snap.activeApp.lowercased()) {
+            let refusal = RefusalDetails(
+                refusalCode: .staleSnapshot,
+                reason: "Snapshot '\(snap.snapshotId)' belongs to '\(snap.activeApp)', not requested app '\(expApp)'.",
+                suggestion: "Take a fresh cux_snapshot for '\(expApp)' before acting.",
+                requiresFocus: false,
+                targetApp: snap.activeApp,
+                targetWindowID: snap.windowID,
+                snapshotId: snap.snapshotId,
+                expectedSnapshotId: requestedSnapshotId
+            )
+            throw OCUError.refused(refusal, code: .staleSnapshot)
+        }
+        if let expWid = expectedWindowID, expWid > 0, let snapWid = snap.windowID, snapWid > 0, snapWid != expWid {
+            let refusal = RefusalDetails(
+                refusalCode: .staleSnapshot,
+                reason: "Snapshot '\(snap.snapshotId)' is bound to window #\(snapWid), not requested window #\(expWid).",
+                suggestion: "Take a fresh cux_snapshot scoped to window #\(expWid).",
+                requiresFocus: false,
+                targetApp: snap.activeApp,
+                targetWindowID: snapWid,
+                snapshotId: snap.snapshotId,
+                expectedSnapshotId: requestedSnapshotId
+            )
+            throw OCUError.refused(refusal, code: .staleSnapshot)
+        }
+        if let requested = requestedSnapshotId, let superseding = isSnapshotSuperseded(snap) {
+            let refusal = RefusalDetails(
+                refusalCode: .staleSnapshot,
+                reason: "Snapshot '\(requested)' has been superseded by newer snapshot '\(superseding.snapshotId)' for '\(snap.activeApp)'.",
+                suggestion: "Use element refs from '\(superseding.snapshotId)' (e.g. \(superseding.snapshotId):@e1) or run a fresh cux_snapshot.",
+                requiresFocus: false,
+                targetApp: snap.activeApp,
+                targetWindowID: snap.windowID,
+                snapshotId: superseding.snapshotId,
+                expectedSnapshotId: requested
+            )
+            throw OCUError.refused(refusal, code: .staleSnapshot)
+        }
+        let ttl = maxAgeSeconds ?? Self.defaultTTLSeconds
+        if ttl > 0, let snapDate = parseTimestamp(snap.timestamp) {
+            let age = now.timeIntervalSince(snapDate)
+            if age > ttl {
+                let refusal = RefusalDetails(
+                    refusalCode: .staleSnapshot,
+                    reason: "Snapshot '\(snap.snapshotId)' is \(Int(age))s old (exceeds TTL of \(Int(ttl))s).",
+                    suggestion: "Capture a fresh cux_snapshot before retrying this action.",
+                    requiresFocus: false,
+                    targetApp: snap.activeApp,
+                    targetWindowID: snap.windowID,
+                    snapshotId: snap.snapshotId,
+                    expectedSnapshotId: requestedSnapshotId
+                )
+                throw OCUError.refused(refusal, code: .staleSnapshot)
+            }
+        }
+        if let inspector = liveWindowInspector, let live = inspector(snap.activePid, snap.windowID) {
+            if !live.exists {
+                let refusal = RefusalDetails(
+                    refusalCode: .staleSnapshot,
+                    reason: "Target window for snapshot '\(snap.snapshotId)' ('\(snap.activeApp)') is no longer open.",
+                    suggestion: "Verify the app window is open and take a fresh cux_snapshot.",
+                    requiresFocus: false,
+                    targetApp: snap.activeApp,
+                    targetWindowID: snap.windowID,
+                    snapshotId: snap.snapshotId,
+                    expectedSnapshotId: requestedSnapshotId
+                )
+                throw OCUError.refused(refusal, code: .staleSnapshot)
+            }
+            if let liveApp = live.appName, !liveApp.isEmpty,
+               !liveApp.lowercased().contains(snap.activeApp.lowercased()) &&
+               !snap.activeApp.lowercased().contains(liveApp.lowercased()) {
+                let refusal = RefusalDetails(
+                    refusalCode: .staleSnapshot,
+                    reason: "Window ownership changed from '\(snap.activeApp)' to '\(liveApp)' since snapshot '\(snap.snapshotId)'.",
+                    suggestion: "Take a fresh cux_snapshot before acting.",
+                    requiresFocus: false,
+                    targetApp: liveApp,
+                    targetWindowID: live.windowID,
+                    snapshotId: snap.snapshotId,
+                    expectedSnapshotId: requestedSnapshotId
+                )
+                throw OCUError.refused(refusal, code: .staleSnapshot)
+            }
+            if let liveWid = live.windowID, let snapWid = snap.windowID, snapWid > 0, liveWid > 0, liveWid != snapWid {
+                let refusal = RefusalDetails(
+                    refusalCode: .staleSnapshot,
+                    reason: "Window ID changed from #\(snapWid) to #\(liveWid) since snapshot '\(snap.snapshotId)'.",
+                    suggestion: "Take a fresh cux_snapshot before acting.",
+                    requiresFocus: false,
+                    targetApp: snap.activeApp,
+                    targetWindowID: liveWid,
+                    snapshotId: snap.snapshotId,
+                    expectedSnapshotId: requestedSnapshotId
+                )
+                throw OCUError.refused(refusal, code: .staleSnapshot)
+            }
+        }
+    }
+
+    /// Resolves and validates a versioned (`s1:@e2`), bare (`@e2`), or label target against snapshot history,
+    /// TTL, and window ownership. Rejects stale/mismatched snapshots with `refusal_code: "stale_snapshot"`.
+    public func resolveValidatedTarget(
+        _ target: String,
+        expectedSnapshotId: String? = nil,
+        expectedApp: String? = nil,
+        expectedWindowID: UInt32? = nil,
+        maxAgeSeconds: TimeInterval? = nil,
+        now: Date = Date()
+    ) throws -> (element: UIElementRef, snapshot: SnapshotResult) {
+        let parsed = try Self.parseElementReference(target, explicitSnapshotId: expectedSnapshotId)
+        guard !parsed.raw.isEmpty else {
             throw OCUError(
                 code: .invalidArguments,
                 message: "Empty target reference.",
-                recoveryHint: "Provide a valid element reference like '@e1' or coordinates."
+                recoveryHint: "Provide a valid element reference like '@e1', 's1:@e1', or coordinates."
             )
         }
 
-        if let snapshot = currentSnapshot() {
-            let normalizedRef = trimmed.hasPrefix("@") ? trimmed.lowercased() : "@\(trimmed.lowercased())"
-            if let exactRef = snapshot.elements.first(where: { $0.ref.lowercased() == normalizedRef }) {
-                return exactRef
+        if let snapId = parsed.snapshotId {
+            guard let targetSnap = snapshot(byId: snapId) else {
+                let latestId = currentSnapshot()?.snapshotId
+                let refusal = RefusalDetails(
+                    refusalCode: .staleSnapshot,
+                    reason: "Snapshot '\(snapId)' does not exist or has been evicted from history.",
+                    suggestion: latestId.map { "Use a ref from latest snapshot '\($0)' or capture a fresh cux_snapshot." } ?? "Capture a fresh cux_snapshot first.",
+                    requiresFocus: false,
+                    snapshotId: latestId,
+                    expectedSnapshotId: snapId
+                )
+                throw OCUError.refused(refusal, code: .staleSnapshot)
             }
+            try validateSnapshotFreshnessAndScope(
+                targetSnap,
+                requestedSnapshotId: snapId,
+                expectedApp: expectedApp,
+                expectedWindowID: expectedWindowID,
+                maxAgeSeconds: maxAgeSeconds,
+                now: now
+            )
+            if parsed.isElementRef {
+                if let exact = targetSnap.elements.first(where: { $0.ref.lowercased() == parsed.ref }) {
+                    return (exact, targetSnap)
+                }
+            } else {
+                let lowerQ = parsed.ref.lowercased()
+                if let exact = targetSnap.elements.first(where: { $0.label.lowercased() == lowerQ }) {
+                    return (exact, targetSnap)
+                }
+                if let partial = targetSnap.elements.first(where: { $0.label.lowercased().contains(lowerQ) }) {
+                    return (partial, targetSnap)
+                }
+            }
+            throw OCUError(
+                code: .elementNotFound,
+                message: "Element '\(parsed.ref)' not found in snapshot '\(targetSnap.snapshotId)' ('\(targetSnap.activeApp)').",
+                recoveryHint: "Call cux_snapshot to inspect available refs for '\(targetSnap.activeApp)'."
+            )
+        }
 
-            let lowerQuery = trimmed.lowercased()
+        // Backward-compatible bare `@eN` resolution: binds to the current snapshot and verifies TTL + window scope.
+        if parsed.isElementRef, let snapshot = currentSnapshot() {
+            try validateSnapshotFreshnessAndScope(
+                snapshot,
+                requestedSnapshotId: nil,
+                expectedApp: expectedApp,
+                expectedWindowID: expectedWindowID,
+                maxAgeSeconds: maxAgeSeconds,
+                now: now
+            )
+            if let exactRef = snapshot.elements.first(where: { $0.ref.lowercased() == parsed.ref }) {
+                return (exactRef, snapshot)
+            }
+            throw OCUError(
+                code: .elementNotFound,
+                message: "Could not find element '\(parsed.ref)' in current snapshot '\(snapshot.snapshotId)' ('\(snapshot.activeApp)').",
+                recoveryHint: "Call cux_snapshot to inspect available @e1..@eN references."
+            )
+        }
+
+        // Non-`@eN` label lookup or no existing snapshot: preserve existing search + fresh capture fallback.
+        if let snapshot = currentSnapshot() {
+            let lowerQuery = parsed.raw.lowercased()
             if let exactLabel = snapshot.elements.first(where: { $0.label.lowercased() == lowerQuery }) {
-                return exactLabel
+                try validateSnapshotFreshnessAndScope(
+                    snapshot,
+                    requestedSnapshotId: nil,
+                    expectedApp: expectedApp,
+                    expectedWindowID: expectedWindowID,
+                    maxAgeSeconds: maxAgeSeconds,
+                    now: now
+                )
+                return (exactLabel, snapshot)
             }
             if let partialLabel = snapshot.elements.first(where: { $0.label.lowercased().contains(lowerQuery) }) {
-                return partialLabel
+                try validateSnapshotFreshnessAndScope(
+                    snapshot,
+                    requestedSnapshotId: nil,
+                    expectedApp: expectedApp,
+                    expectedWindowID: expectedWindowID,
+                    maxAgeSeconds: maxAgeSeconds,
+                    now: now
+                )
+                return (partialLabel, snapshot)
             }
         }
 
-        let freshSnapshot = try captureSnapshot(enableOCR: true, enableSoM: false)
-        let normalizedRef = trimmed.hasPrefix("@") ? trimmed.lowercased() : "@\(trimmed.lowercased())"
+        let freshSnapshot = try captureSnapshot(appName: expectedApp, preferredWindowID: expectedWindowID, enableOCR: true, enableSoM: false)
+        let normalizedRef = parsed.raw.hasPrefix("@") ? parsed.raw.lowercased() : "@\(parsed.raw.lowercased())"
         if let exactRef = freshSnapshot.elements.first(where: { $0.ref.lowercased() == normalizedRef }) {
-            return exactRef
+            return (exactRef, freshSnapshot)
         }
-        let lowerQuery = trimmed.lowercased()
+        let lowerQuery = parsed.raw.lowercased()
         if let match = freshSnapshot.elements.first(where: { $0.label.lowercased().contains(lowerQuery) }) {
-            return match
+            return (match, freshSnapshot)
         }
 
         throw OCUError(
@@ -425,6 +950,10 @@ public final class ElementSnapshotStore: @unchecked Sendable {
             message: "Could not find UI element matching '\(target)' in active window '\(freshSnapshot.activeApp)'.",
             recoveryHint: "Call cux_snapshot (with --ocr or --som) to inspect available @e1..@eN references."
         )
+    }
+
+    public func resolveTarget(_ target: String, expectedSnapshotId: String? = nil) throws -> UIElementRef {
+        try resolveValidatedTarget(target, expectedSnapshotId: expectedSnapshotId).element
     }
 
     /// Instant targeted element lookup (`ocu query`) without full screenshot encoding overhead.
@@ -616,13 +1145,40 @@ public final class ElementSnapshotStore: @unchecked Sendable {
     }
 
     private func loadFromDiskIfNeeded() {
-        guard FileManager.default.fileExists(atPath: snapshotFileURL.path),
-              let data = try? Data(contentsOf: snapshotFileURL),
-              let decoded = try? JSONDecoder().decode(SnapshotResult.self, from: data) else {
-            return
-        }
         lock.lock()
-        latestSnapshot = decoded
-        lock.unlock()
+        defer { lock.unlock() }
+        if FileManager.default.fileExists(atPath: historyFileURL.path),
+           let data = try? Data(contentsOf: historyFileURL),
+           let decoded = try? JSONDecoder().decode(PersistedSnapshotHistory.self, from: data) {
+            nextSnapshotSeq = max(nextSnapshotSeq, decoded.nextSequence)
+            snapshotHistory = Array(decoded.snapshots.suffix(Self.maxHistoryCount))
+            if latestSnapshot == nil {
+                latestSnapshot = snapshotHistory.last
+            }
+            for snap in snapshotHistory where snap.activePid > 0 {
+                snapshotsByPid[snap.activePid] = snap
+            }
+        }
+        if FileManager.default.fileExists(atPath: snapshotFileURL.path),
+           let data = try? Data(contentsOf: snapshotFileURL),
+           let decoded = try? JSONDecoder().decode(SnapshotResult.self, from: data) {
+            latestSnapshot = decoded
+            if let v = decoded.snapshotVersion, v >= nextSnapshotSeq {
+                nextSnapshotSeq = v + 1
+            } else if decoded.snapshotId.hasPrefix("s"),
+                      let parsed = Int(decoded.snapshotId.dropFirst()),
+                      parsed >= nextSnapshotSeq {
+                nextSnapshotSeq = parsed + 1
+            }
+            if !snapshotHistory.contains(where: { $0.snapshotId == decoded.snapshotId }) {
+                snapshotHistory.append(decoded)
+                if snapshotHistory.count > Self.maxHistoryCount {
+                    snapshotHistory.removeFirst(snapshotHistory.count - Self.maxHistoryCount)
+                }
+            }
+            if decoded.activePid > 0 {
+                snapshotsByPid[decoded.activePid] = decoded
+            }
+        }
     }
 }
