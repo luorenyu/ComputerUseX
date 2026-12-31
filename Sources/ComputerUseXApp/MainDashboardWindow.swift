@@ -24,6 +24,10 @@ public final class MainDashboardViewModel: ObservableObject, @unchecked Sendable
     @Published public var bills: [UsageSessionBill] = []
     @Published public var auditRecords: [AuditRecord] = []
     @Published public var expandedBillIds: Set<String> = []
+    @Published public var sumTotalSec: Double = 0
+    @Published public var sumToolSec: Double = 0
+    @Published public var sumTokens: Int = 0
+    @Published public var sumCostUSD: Double = 0
 
     @Published public var operatorAgent: String = "Antigravity"
     @Published public var operatorModel: String = "Gemini 4 Argon Medium"
@@ -37,30 +41,51 @@ public final class MainDashboardViewModel: ObservableObject, @unchecked Sendable
     }
 
     public func refresh() {
-        var cfg = AuditAndSecurityGuard.shared.loadConfig()
-        if cfg.allowedApps.isEmpty {
-            cfg.allowedApps = OCUSecurityConfig.defaultAllowedApps
-            AuditAndSecurityGuard.shared.saveConfig(cfg)
-        }
-        let allBills = SessionBillingManager.shared.recentBills(limit: 100).reversed()
-        let audits = AuditAndSecurityGuard.shared.recentAuditRecords(limit: 40).reversed()
-        let op = SessionBillingManager.shared.detectCurrentOperator()
-        let axOk = PermissionManager.shared.isAccessibilityGranted(prompt: false)
-        let srOk = PermissionManager.shared.isScreenRecordingGranted(prompt: false)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            var cfg = AuditAndSecurityGuard.shared.loadConfig()
+            if cfg.allowedApps.isEmpty {
+                cfg.allowedApps = OCUSecurityConfig.defaultAllowedApps
+                AuditAndSecurityGuard.shared.saveConfig(cfg)
+            }
+            let allBills = Array(SessionBillingManager.shared.recentBills(limit: 100).reversed())
+            let audits = Array(AuditAndSecurityGuard.shared.recentAuditRecords(limit: 40).reversed())
+            let op = SessionBillingManager.shared.detectCurrentOperator()
+            let axOk = PermissionManager.shared.isAccessibilityGranted(prompt: false)
+            let srOk = PermissionManager.shared.isScreenRecordingGranted(prompt: false)
+            let virtualDefault = MouseController.shared.useVirtualCursorByDefault
 
-        DispatchQueue.main.async {
-            self.allowAnyApp = !cfg.interactiveAppConsent
-            self.allowedApps = cfg.allowedApps
-            self.blockedApps = cfg.blockedApps
-            self.bills = Array(allBills)
-            self.auditRecords = Array(audits)
-            self.operatorAgent = op.agentName
-            self.operatorModel = op.modelName
-            self.accessibilityGranted = axOk
-            self.screenRecordingGranted = srOk
-            self.backgroundVirtualMode = MouseController.shared.useVirtualCursorByDefault
-            if let firstBill = self.bills.first, self.expandedBillIds.isEmpty {
-                self.expandedBillIds.insert(firstBill.billId)
+            let totalSec = allBills.reduce(0.0) { $0 + max($1.totalDurationSeconds, $1.toolExecutionSeconds) }
+            let toolSec = allBills.reduce(0.0) { $0 + $1.toolExecutionSeconds }
+            let tokens = allBills.reduce(0) { $0 + $1.totalTokens }
+            let costUSD = allBills.reduce(0.0) { $0 + $1.costUSD }
+
+            var iconNames = Set(cfg.allowedApps)
+            for bill in allBills {
+                iconNames.insert(bill.targetApps.first ?? "Finder")
+            }
+            for name in iconNames {
+                _ = AppIconResolver.icon(for: name)
+            }
+
+            DispatchQueue.main.async {
+                self.allowAnyApp = !cfg.interactiveAppConsent
+                self.allowedApps = cfg.allowedApps
+                self.blockedApps = cfg.blockedApps
+                self.bills = allBills
+                self.auditRecords = audits
+                self.sumTotalSec = totalSec
+                self.sumToolSec = toolSec
+                self.sumTokens = tokens
+                self.sumCostUSD = costUSD
+                self.operatorAgent = op.agentName
+                self.operatorModel = op.modelName
+                self.accessibilityGranted = axOk
+                self.screenRecordingGranted = srOk
+                self.backgroundVirtualMode = virtualDefault
+                if let firstBill = self.bills.first, self.expandedBillIds.isEmpty {
+                    self.expandedBillIds.insert(firstBill.billId)
+                }
             }
         }
     }
@@ -161,7 +186,7 @@ public final class MainDashboardWindowController: @unchecked Sendable {
                     backing: .buffered,
                     defer: false
                 )
-                win.title = "ComputerUseX — 电脑操控中心"
+                win.title = "ComputerUseX v\(DaemonAppCoordinator.shared.appVersionString) — 电脑操控中心"
                 win.titlebarAppearsTransparent = true
                 win.titleVisibility = .hidden
                 win.appearance = NSAppearance(named: .darkAqua)
@@ -185,6 +210,28 @@ public final class MainDashboardWindowController: @unchecked Sendable {
 
     public func refreshData() {
         viewModel.refresh()
+    }
+
+    public func currentWindowScreenRect() -> ScreenRect? {
+        var rect: ScreenRect? = nil
+        let block = {
+            guard let win = self.window, win.isVisible else { return }
+            let mainScreenH = NSScreen.screens.first?.frame.height ?? 900.0
+            let winTopLeftX = Double(win.frame.minX)
+            let winTopLeftY = Double(mainScreenH - win.frame.maxY)
+            rect = ScreenRect(
+                x: winTopLeftX,
+                y: winTopLeftY,
+                width: Double(win.frame.width),
+                height: Double(win.frame.height)
+            )
+        }
+        if Thread.isMainThread {
+            block()
+        } else {
+            DispatchQueue.main.sync(execute: block)
+        }
+        return rect
     }
 
     public func screenRectForTab(_ sec: DashboardSection) -> ScreenRect {
@@ -234,16 +281,27 @@ public final class MainDashboardWindowController: @unchecked Sendable {
         var startPoint = PermissionManager.shared.currentMouseLocation()
         DispatchQueue.main.sync {
             MiniPreviewWindowController.shared.viewModel.targetWindowID = 0
-            if let win = self.window {
-                let mainScreenH = NSScreen.screens.first?.frame.height ?? 900.0
-                let winTopLeftX = Double(win.frame.minX)
-                let winTopLeftY = Double(mainScreenH - win.frame.maxY)
+            MiniPreviewWindowController.shared.hidePreview()
+            if let dashRect = self.currentWindowScreenRect() {
                 startPoint = ScreenPoint(
-                    x: winTopLeftX + Double(win.frame.width) * 0.65,
-                    y: winTopLeftY + 128
+                    x: dashRect.x + dashRect.width * 0.65,
+                    y: dashRect.y + 128
                 )
+                let dashWinID = UInt32(max(0, self.window?.windowNumber ?? 0))
+                let myPid = ProcessInfo.processInfo.processIdentifier
+                MouseController.shared.saveTargetContext(
+                    pid: myPid,
+                    windowID: dashWinID,
+                    bounds: dashRect,
+                    appName: "ComputerUseX",
+                    cursorPoint: startPoint
+                )
+                OverlayHUDWindowController.shared.viewModel.targetWindowBounds = dashRect
+                OverlayHUDWindowController.shared.viewModel.targetAppName = "ComputerUseX"
+                OverlayHUDWindowController.shared.viewModel.updateActiveScreen(for: dashRect.center)
+            } else {
+                OverlayHUDWindowController.shared.viewModel.updateActiveScreen(for: startPoint)
             }
-            OverlayHUDWindowController.shared.viewModel.updateActiveScreen(for: startPoint)
         }
 
         KillSwitchMonitor.shared.reset()
@@ -351,12 +409,43 @@ public final class MainDashboardWindowController: @unchecked Sendable {
 
 // MARK: - App Icon Lookup Helper
 
+private final class AppIconCacheStorage: @unchecked Sendable {
+    let lock = NSLock()
+    var icons: [String: NSImage] = [:]
+    var missing: Set<String> = []
+}
+
 enum AppIconResolver {
+    private static let cache = AppIconCacheStorage()
+
     static func icon(for appIdentifierOrName: String) -> NSImage? {
         let trimmed = appIdentifierOrName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let lower = trimmed.lowercased()
 
+        cache.lock.lock()
+        if let cached = cache.icons[lower] {
+            cache.lock.unlock()
+            return cached
+        }
+        if cache.missing.contains(lower) {
+            cache.lock.unlock()
+            return nil
+        }
+        cache.lock.unlock()
+
+        let resolved = resolveUncached(trimmed: trimmed, lower: lower)
+        cache.lock.lock()
+        if let img = resolved {
+            cache.icons[lower] = img
+        } else {
+            cache.missing.insert(lower)
+        }
+        cache.lock.unlock()
+        return resolved
+    }
+
+    private static func resolveUncached(trimmed: String, lower: String) -> NSImage? {
         // 1. Check standard application bundle paths first (avoids matching helper processes like WeChatAppEx Helper)
         let candidatePaths: [String] = [
             "/Applications/\(trimmed).app",
@@ -469,6 +558,18 @@ struct MainDashboardRootView: View {
                             Text("电脑操控")
                                 .font(.system(size: 26, weight: .bold))
                                 .foregroundColor(.white)
+                            Text("v\(DaemonAppCoordinator.shared.appVersionString)")
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .foregroundColor(GeminiPalette.textSkyBright)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    Capsule()
+                                        .fill(GeminiPalette.blue.opacity(0.22))
+                                        .overlay(
+                                            Capsule().strokeBorder(GeminiPalette.textSkyBright.opacity(0.35), lineWidth: 0.8)
+                                        )
+                                )
                         }
                         Text("管理 AI Agent 应用操控权限、后台画中画预览策略与任务使用账单")
                             .font(.system(size: 13, weight: .regular))
@@ -489,9 +590,7 @@ struct MainDashboardRootView: View {
                         ForEach(DashboardSection.allCases) { sec in
                             let isSelected = (viewModel.selectedSection == sec)
                             Button(action: {
-                                withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
-                                    viewModel.selectedSection = sec
-                                }
+                                viewModel.selectedSection = sec
                             }) {
                                 HStack(spacing: 7) {
                                     if isSelected {
@@ -544,6 +643,7 @@ struct MainDashboardRootView: View {
                             Capsule().strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
                         }
                     )
+                    .animation(.easeOut(duration: 0.16), value: viewModel.selectedSection)
 
                     Spacer()
 
@@ -972,14 +1072,12 @@ struct MainDashboardRootView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 11)
                         .background(
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                    .fill(.ultraThinMaterial)
-                                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                    .fill(cardDark)
-                                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                    .strokeBorder(GeminiPalette.subtleBorderGradient, lineWidth: 1)
-                            }
+                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                .fill(GeminiPalette.surfaceCard.opacity(0.75))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                        .strokeBorder(GeminiPalette.subtleBorderGradient, lineWidth: 1)
+                                )
                         )
                     }
                 }
@@ -991,10 +1089,10 @@ struct MainDashboardRootView: View {
 
     private var historyAndBillingView: some View {
         let totalSessions = viewModel.bills.count
-        let sumTotalSec = viewModel.bills.reduce(0.0) { $0 + max($1.totalDurationSeconds, $1.toolExecutionSeconds) }
-        let sumToolSec = viewModel.bills.reduce(0.0) { $0 + $1.toolExecutionSeconds }
-        let sumTokens = viewModel.bills.reduce(0) { $0 + $1.totalTokens }
-        let sumCostUSD = viewModel.bills.reduce(0.0) { $0 + $1.costUSD }
+        let sumTotalSec = viewModel.sumTotalSec
+        let sumToolSec = viewModel.sumToolSec
+        let sumTokens = viewModel.sumTokens
+        let sumCostUSD = viewModel.sumCostUSD
 
         return VStack(alignment: .leading, spacing: 22) {
             // 1. Summary KPI Row
@@ -1047,7 +1145,7 @@ struct MainDashboardRootView: View {
                             }
                         )
                 } else {
-                    VStack(spacing: 12) {
+                    LazyVStack(spacing: 12) {
                         ForEach(viewModel.bills) { bill in
                             let isExpanded = viewModel.expandedBillIds.contains(bill.billId)
                             VStack(alignment: .leading, spacing: 0) {
@@ -1179,14 +1277,12 @@ struct MainDashboardRootView: View {
                                 }
                             }
                             .background(
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                        .fill(.ultraThinMaterial)
-                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                        .fill(cardDark)
-                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                        .strokeBorder(GeminiPalette.subtleBorderGradient, lineWidth: 1)
-                                }
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .fill(GeminiPalette.surfaceCard.opacity(0.78))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                            .strokeBorder(GeminiPalette.subtleBorderGradient, lineWidth: 1)
+                                    )
                             )
                         }
                     }

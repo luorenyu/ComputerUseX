@@ -28,13 +28,34 @@ swift "${ROOT_DIR}/scripts/generate-icon.swift" "${RESOURCES_DIR}/AppIcon.icns" 
 mkdir -p "${ROOT_DIR}/plugins/codex/plugins/computer-use-x/assets"
 cp "${RESOURCES_DIR}/app-icon.png" "${ROOT_DIR}/plugins/codex/plugins/computer-use-x/assets/app-icon.png"
 
-# Prefer an explicit CODESIGN_IDENTITY env var or a deterministic Apple Development certificate
-# so rebuilds keep macOS TCC permissions; otherwise fall back to ad-hoc signature (e.g. in CI).
+# Prefer an explicit CODESIGN_IDENTITY env var, otherwise preserve the signing certificate of
+# the installed /Applications/ComputerUseX.app (or deterministic Apple Development identity)
+# so rebuilds keep macOS TCC permissions; fall back to ad-hoc signature (e.g. in CI).
 if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
     DEV_HASH="${CODESIGN_IDENTITY}"
-    DEV_NAME="Custom Identity"
+    DEV_IDENTITY_LINE="$(security find-identity -v -p codesigning 2>/dev/null | grep -F "${CODESIGN_IDENTITY}" | head -n 1 || true)"
+    DEV_NAME="$(echo "${DEV_IDENTITY_LINE}" | awk -F'"' '{print $2}' || true)"
+    if [[ -z "${DEV_NAME}" ]]; then
+        DEV_NAME="Custom Identity"
+    fi
 else
-    DEV_IDENTITY_LINE="$(security find-identity -v -p codesigning 2>/dev/null | grep "Apple Development:" | sort -k3 | head -n 1 || true)"
+    ALL_DEV_IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null | grep "Apple Development:" || true)"
+    DEV_IDENTITY_LINE=""
+
+    if [[ -d "/Applications/ComputerUseX.app" ]]; then
+        INSTALLED_CN="$(codesign -dvvv /Applications/ComputerUseX.app 2>&1 | sed -n 's/^Authority=\(Apple Development:.*\)$/\1/p' | head -n 1 || true)"
+        if [[ -n "${INSTALLED_CN}" ]]; then
+            DEV_IDENTITY_LINE="$(printf '%s\n' "${ALL_DEV_IDENTITIES}" | grep -F "\"${INSTALLED_CN}\"" | head -n 1 || true)"
+        fi
+    fi
+
+    if [[ -z "${DEV_IDENTITY_LINE}" ]]; then
+        DEV_IDENTITY_LINE="$(printf '%s\n' "${ALL_DEV_IDENTITIES}" | grep -F "DW9L98S364" | head -n 1 || true)"
+    fi
+    if [[ -z "${DEV_IDENTITY_LINE}" ]]; then
+        DEV_IDENTITY_LINE="$(printf '%s\n' "${ALL_DEV_IDENTITIES}" | sort -k3 | head -n 1 || true)"
+    fi
+
     DEV_HASH="$(echo "${DEV_IDENTITY_LINE}" | awk '{print $2}' || true)"
     DEV_NAME="$(echo "${DEV_IDENTITY_LINE}" | awk -F'"' '{print $2}' || true)"
 fi

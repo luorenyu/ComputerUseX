@@ -10,6 +10,7 @@ public final class UnixSocketIPC: @unchecked Sendable {
     private var isRunning = false
     private let acceptQueue = DispatchQueue(label: "org.computerusex.ipc.accept", qos: .userInteractive)
     private let clientQueue = DispatchQueue(label: "org.computerusex.ipc.client", qos: .userInteractive, attributes: .concurrent)
+    private static let hudEventQueue = DispatchQueue(label: "org.computerusex.ipc.hud", qos: .userInteractive)
 
     public init() {}
 
@@ -134,7 +135,13 @@ public final class UnixSocketIPC: @unchecked Sendable {
 
         let response: IPCResponse
         if let request = try? JSONDecoder().decode(IPCRequest.self, from: dataBuffer) {
-            response = OCUCommandExecutor.shared.execute(request, isDaemonContext: true)
+            if request.command == "hud_event" {
+                response = hudEventQueue.sync {
+                    OCUCommandExecutor.shared.execute(request, isDaemonContext: true)
+                }
+            } else {
+                response = OCUCommandExecutor.shared.execute(request, isDaemonContext: true)
+            }
         } else {
             response = IPCResponse(
                 id: "invalid",
@@ -244,9 +251,154 @@ public final class UnixSocketIPC: @unchecked Sendable {
         return try JSONDecoder().decode(IPCResponse.self, from: responseData)
     }
 
-    /// Executes request via OpenComputerUse.app daemon if available and permitted,
+    private static let autoLaunchLock = NSLock()
+    private static var lastAutoLaunchAttempt: Date? = nil
+    private static let autoLaunchCooldown: TimeInterval = 15.0
+
+    private static let nonAutoLaunchCommands: Set<String> = [
+        "status",
+        "hud_event",
+        "audit",
+        "insights",
+        "optimize-report",
+        "install_mcp",
+        "install-mcp",
+        "allow_app",
+        "allow-app",
+        "block_app",
+        "block-app",
+        "bill",
+        "bills",
+        "session_finish",
+        "reset_safety"
+    ]
+
+    /// Commands that drive desktop UI or visual feedback benefit from launching the HUD daemon.
+    public static func shouldAutoLaunchDaemon(for command: String) -> Bool {
+        !nonAutoLaunchCommands.contains(command)
+    }
+
+    /// Suppresses daemon auto-launch inside test runners, the daemon itself, or when explicitly disabled.
+    public static func isAutoLaunchSuppressed(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        processName: String = ProcessInfo.processInfo.processName,
+        executableName: String? = Bundle.main.executableURL?.lastPathComponent
+    ) -> Bool {
+        if environment["CUX_NO_AUTO_LAUNCH"] == "1" || environment["CUX_AUTO_LAUNCH_DAEMON"] == "0" {
+            return true
+        }
+        if environment["XCTestConfigurationFilePath"] != nil || processName == "xctest" {
+            return true
+        }
+        if executableName == "ComputerUseXApp" {
+            return true
+        }
+        return false
+    }
+
+    /// Locates an installed `ComputerUseX.app` bundle containing `Contents/MacOS/ComputerUseXApp`.
+    public static func resolveDaemonAppBundleURL(
+        executablePath: String? = nil,
+        searchPaths: [String]? = nil
+    ) -> URL? {
+        let fm = FileManager.default
+        let resolvedExecPath = executablePath
+            ?? Bundle.main.executableURL?.resolvingSymlinksInPath().path
+            ?? CommandLine.arguments.first
+
+        var candidates: [URL] = []
+        if let execPath = resolvedExecPath, !execPath.isEmpty {
+            let execURL = URL(fileURLWithPath: execPath).resolvingSymlinksInPath()
+            let macOSDir = execURL.deletingLastPathComponent()
+            let contentsDir = macOSDir.deletingLastPathComponent()
+            let enclosingApp = contentsDir.deletingLastPathComponent()
+            if macOSDir.lastPathComponent == "MacOS",
+               contentsDir.lastPathComponent == "Contents",
+               enclosingApp.pathExtension == "app" {
+                candidates.append(enclosingApp)
+            }
+            // Sibling ComputerUseX.app (e.g. dist/cux alongside dist/ComputerUseX.app)
+            candidates.append(macOSDir.appendingPathComponent("ComputerUseX.app", isDirectory: true))
+        }
+
+        let fallbackPaths = searchPaths ?? [
+            "/Applications/ComputerUseX.app",
+            (NSHomeDirectory() as NSString).appendingPathComponent("Applications/ComputerUseX.app")
+        ]
+        for path in fallbackPaths {
+            candidates.append(URL(fileURLWithPath: path, isDirectory: true))
+        }
+
+        var seen = Set<String>()
+        for bundleURL in candidates {
+            let standardized = bundleURL.standardizedFileURL.path
+            guard seen.insert(standardized).inserted else { continue }
+            let appBinary = bundleURL
+                .appendingPathComponent("Contents/MacOS/ComputerUseXApp")
+                .path
+            if fm.isExecutableFile(atPath: appBinary) {
+                return bundleURL
+            }
+        }
+        return nil
+    }
+
+    /// Launches `ComputerUseX.app` in the background (`open -g`) when its IPC socket is offline,
+    /// waiting briefly for the socket to become reachable so visual HUD feedback renders on the first action.
+    @discardableResult
+    public static func ensureDaemonRunningIfInstalled(
+        socketPath: String = defaultSocketPath,
+        timeout: TimeInterval = 2.0
+    ) -> Bool {
+        if isDaemonReachable(socketPath: socketPath) {
+            return true
+        }
+        if isAutoLaunchSuppressed() {
+            return false
+        }
+
+        autoLaunchLock.lock()
+        let now = Date()
+        if let last = lastAutoLaunchAttempt, now.timeIntervalSince(last) < autoLaunchCooldown {
+            autoLaunchLock.unlock()
+            return isDaemonReachable(socketPath: socketPath)
+        }
+        lastAutoLaunchAttempt = now
+        autoLaunchLock.unlock()
+
+        guard let appURL = resolveDaemonAppBundleURL() else {
+            return false
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-g", appURL.path]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {
+            return false
+        }
+        guard proc.terminationStatus == 0 else {
+            return false
+        }
+
+        let deadline = Date().addingTimeInterval(max(0.0, timeout))
+        while Date() < deadline {
+            if isDaemonReachable(socketPath: socketPath) {
+                return true
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        return isDaemonReachable(socketPath: socketPath)
+    }
+
+    /// Executes request via ComputerUseX.app daemon if available and permitted,
+    /// auto-launching ComputerUseX.app in the background when needed,
     /// or executes in-process (inheriting host Terminal/IDE TCC permissions) while
-    /// streaming all visual HUD events live to OpenComputerUse.app!
+    /// streaming all visual HUD events live to ComputerUseX.app!
     public static func executeRoutingThroughDaemonIfAvailable(
         _ rawRequest: IPCRequest,
         preferDaemon: Bool = true
@@ -267,7 +419,10 @@ public final class UnixSocketIPC: @unchecked Sendable {
                 request.steps = innerSteps
             }
         }
-        let daemonOnline = isDaemonReachable()
+        var daemonOnline = isDaemonReachable()
+        if preferDaemon && !daemonOnline && shouldAutoLaunchDaemon(for: request.command) {
+            daemonOnline = ensureDaemonRunningIfInstalled()
+        }
 
         if preferDaemon && daemonOnline {
             // Check daemon permission status
@@ -283,7 +438,7 @@ public final class UnixSocketIPC: @unchecked Sendable {
             }
 
             // Daemon is online for HUD, and local CLI process has inherited TCC permissions from host IDE/Terminal!
-            // Bridge all HUD events from local process -> OpenComputerUse.app HUD overlay in real time.
+            // Bridge all HUD events from local process -> ComputerUseX.app HUD overlay in real time.
             KillSwitchMonitor.shared.setHUDHandler { event in
                 let hudReq = IPCRequest(command: "hud_event", hudEvent: event)
                 _ = try? sendRequest(hudReq)

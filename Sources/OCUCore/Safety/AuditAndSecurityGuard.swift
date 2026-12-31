@@ -239,6 +239,12 @@ public final class SpaceFocusMonitor: @unchecked Sendable {
         }
     }
 
+    public func currentCommandFlags() -> (spaceSwitched: Bool, focusStolen: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (activeCommandSpaceSwitched, activeCommandFocusStolen)
+    }
+
     private func appendTraceEntry(_ entry: SpaceFocusTraceEntry) {
         let encoder = JSONEncoder()
         guard let data = try? encoder.encode(entry),
@@ -646,20 +652,26 @@ public final class AuditAndSecurityGuard: @unchecked Sendable {
 
             # ComputerUseX (`cux`) — Zero-Focus Desktop Computer Use Skill
 
-            Use `cux_*` MCP tools (`cux_snapshot`, `cux_click`, `cux_type`, `cux_batch`, `cux_browser`, `cux_bill`) or the `cux` CLI (`\(resolvedBin)`) with `--agent "\(agentLabel)"` to inspect and operate macOS apps in the background without hijacking the user's physical mouse cursor.
+            Use `cux_*` MCP tools (`cux_snapshot`, `cux_apps`, `cux_click`, `cux_type`, `cux_batch`, `cux_browser`, `cux_bill`) or the `cux` CLI (`\(resolvedBin)`) with `--agent "\(agentLabel)"` to inspect and operate macOS apps in the background without hijacking the user's physical mouse cursor or foreground window.
+
+            ## Zero-Focus & Non-Interruption Rules (CRITICAL)
+            - **NEVER run bare `open <folder>`, `open -R <file>`, `open -a Finder`, or `osascript -e 'tell application ... to activate'` in shell**: macOS Finder ignores `-g` on folder paths and yanks Finder in front of the user's active foreground app (e.g. Feishu / IDE).
+            - **File/Icon Inspection First**: To inspect `.app` bundles, shortcut aliases, `Info.plist`, `.icns`, or custom `Icon\\r` resources, use headless CLI tools (`sips`, `plutil`, `mdls`, `qlmanage -t`) instead of opening Finder windows.
+            - **Background Folder Access**: When a live Finder GUI window is genuinely required, open it via `cux_apps(app: "Finder", path: "<folder>")` or `\(resolvedBin) apps --app Finder --path "<folder>"` (never pass `focus: true` unless the user explicitly asked to bring a window to the front).
 
             ## Core CLI Workflow
             ```bash
-            # 1. Inspect target app UI (assigns @e1..@eN references)
-            \(resolvedBin) snapshot --app "WeChat" --compact --agent "\(agentLabel)"
+            # 1. Inspect target app UI in background (assigns @e1..@eN references)
+            \(resolvedBin) snapshot --app com.tencent.xinWeChat --compact --agent "\(agentLabel)"
 
-            # 2. Click or type in the background without stealing foreground focus
-            \(resolvedBin) click @e3 --agent "\(agentLabel)"
-            \(resolvedBin) type @e5 "Hello from \(agentLabel)" --clear --submit --agent "\(agentLabel)"
+            # 2. Use a fresh native AX ref for WeChat's top-left search field, not the message editor
+            \(resolvedBin) type @e5 "Bart" --clear --require-focus --agent "\(agentLabel)"
 
-            # 3. Complete task session and close Live PiP preview
+            # 3. Inspect search results in a fresh snapshot of the same window, then finish
             \(resolvedBin) bill --finish --agent "\(agentLabel)"
             ```
+
+            `query` filters the visible UI; it does not search contacts. For search, verify the keyword is in the search field and inspect the loaded results. Never use targetless typing, force, submit, or Return. If only OCR can see the field or focus cannot be confirmed, ask the user to open and fill search manually before reading results. Do not switch Spaces automatically.
             """
         }
 
@@ -851,7 +863,7 @@ public final class AuditAndSecurityGuard: @unchecked Sendable {
             let marketplaceRoot = self.baseDirectory.appendingPathComponent("codex-marketplace", isDirectory: true)
             let marketplaceMetaDir = marketplaceRoot.appendingPathComponent(".agents/plugins", isDirectory: true)
             let pluginBundleDir = marketplaceRoot.appendingPathComponent("plugins/computer-use-x", isDirectory: true)
-            let codexPluginCacheDir = codexDir.appendingPathComponent("plugins/cache/computer-use-x/computer-use-x/1.1.0", isDirectory: true)
+            let codexPluginCacheDir = codexDir.appendingPathComponent("plugins/cache/computer-use-x/computer-use-x/1.2.0", isDirectory: true)
 
             for targetPluginDir in [pluginBundleDir, codexPluginCacheDir] {
                 let metaDir = targetPluginDir.appendingPathComponent(".codex-plugin", isDirectory: true)
@@ -878,7 +890,7 @@ public final class AuditAndSecurityGuard: @unchecked Sendable {
                 let pluginJSON = """
                 {
                   "name": "computer-use-x",
-                  "version": "1.1.0",
+                  "version": "1.2.0",
                   "description": "Zero-focus native macOS Computer Use engine (AXUIElement + Apple Vision OCR + Live PiP Preview + Gemini Aurora HUD + Session Billing).",
                   "author": {
                     "name": "ComputerUseX",

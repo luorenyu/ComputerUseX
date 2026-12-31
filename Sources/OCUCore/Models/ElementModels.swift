@@ -3,6 +3,8 @@ import Foundation
 public enum ElementSource: String, Codable, Sendable {
     case ax = "ax"
     case ocr = "ocr"
+    /// Element read from the browser DOM (CDP / AppleScript JS bridge).
+    case dom = "dom"
 }
 
 public struct UIElementRef: Codable, Equatable, Sendable {
@@ -20,6 +22,8 @@ public struct UIElementRef: Codable, Equatable, Sendable {
     public var windowID: UInt32?
     public var windowTitle: String?
     public var confidence: Double?
+    /// Stable `data-cux-ref` id (e.g. `d3`) for `.dom` elements; used to click through the DOM instead of by pixel.
+    public var domRef: String?
 
     public init(
         ref: String,
@@ -34,7 +38,8 @@ public struct UIElementRef: Codable, Equatable, Sendable {
         pid: Int32,
         windowID: UInt32? = nil,
         windowTitle: String? = nil,
-        confidence: Double? = nil
+        confidence: Double? = nil,
+        domRef: String? = nil
     ) {
         self.ref = ref
         self.source = source
@@ -50,6 +55,7 @@ public struct UIElementRef: Codable, Equatable, Sendable {
         self.windowID = windowID
         self.windowTitle = windowTitle
         self.confidence = confidence
+        self.domRef = domRef
     }
 }
 
@@ -124,6 +130,11 @@ public struct SnapshotResult: Codable, Equatable, Sendable {
     public var imageHash: String?
     public var imageDeduplicated: Bool?
     public var unchangedSinceSnapshotId: String?
+    /// Number of `.dom` elements when the snapshot was built from the browser DOM (no screenshot / OCR).
+    public var domCount: Int?
+    public var pageURL: String?
+    /// Advisory warning shown as `# warn:` (e.g. snapshot window differs from the browser's active tab).
+    public var notice: String?
 
     public init(
         snapshotId: String = UUID().uuidString.prefix(8).lowercased(),
@@ -142,7 +153,10 @@ public struct SnapshotResult: Codable, Equatable, Sendable {
         imageBase64: String? = nil,
         imageHash: String? = nil,
         imageDeduplicated: Bool? = nil,
-        unchangedSinceSnapshotId: String? = nil
+        unchangedSinceSnapshotId: String? = nil,
+        domCount: Int? = nil,
+        pageURL: String? = nil,
+        notice: String? = nil
     ) {
         self.snapshotId = snapshotId
         self.timestamp = timestamp
@@ -161,6 +175,22 @@ public struct SnapshotResult: Codable, Equatable, Sendable {
         self.imageHash = imageHash
         self.imageDeduplicated = imageDeduplicated
         self.unchangedSinceSnapshotId = unchangedSinceSnapshotId
+        self.domCount = domCount
+        self.pageURL = pageURL
+        self.notice = notice
+    }
+
+    /// Non-nil when the page looks like a step only the human can complete (re-authentication, passkey, captcha, login).
+    /// Agents must stop and ask the user instead of trying to bypass it.
+    public var humanActionHint: String? {
+        let markers = [
+            "confirm access", "sudo mode", "use passkey", "verify you are human", "i'm not a robot", "captcha",
+            "two-factor authentication", "验证码", "人机验证", "安全验证", "扫码登录", "短信验证"
+        ]
+        var haystack = (windowTitle ?? "").lowercased()
+        for el in elements.prefix(120) where el.role != "popupbutton" && el.role != "checkbox" && el.role != "radiobutton" && el.role != "tabgroup" { haystack += " " + el.label.lowercased() }
+        guard let hit = markers.first(where: { haystack.contains($0) }) else { return nil }
+        return "page requires human verification (matched \"\(hit)\"); stop and ask the user to complete it, do not attempt to bypass"
     }
 
     /// Formats the snapshot in a token-compact tabular form (`@eX|src|role|x,y|label`), saving ~60% LLM context tokens.
@@ -169,7 +199,10 @@ public struct SnapshotResult: Codable, Equatable, Sendable {
         let b = screenBounds
         let boundsDesc = "[\(Int(b.x)),\(Int(b.y)) \(Int(b.width))x\(Int(b.height))]"
         let widTag = windowID != nil ? "#\(windowID!) " : ""
-        lines.append("# snap:\(snapshotId) | app:\(activeApp)(\(activePid)) | win:\(widTag)\(windowTitle ?? "-") \(boundsDesc) | total:\(elements.count)(ax:\(axCount),ocr:\(ocrCount))")
+        lines.append("# snap:\(snapshotId) | app:\(activeApp)(\(activePid)) | win:\(widTag)\(windowTitle ?? "-") \(boundsDesc) | total:\(elements.count)(ax:\(axCount),ocr:\(ocrCount)\(domCount.map { ",dom:\($0)" } ?? ""))")
+        if let pageURL { lines.append("# url:\(pageURL)") }
+        if let notice { lines.append("# warn: \(notice)") }
+        if let hint = humanActionHint { lines.append("# needs_human: \(hint)") }
         if imageDeduplicated == true, let prevId = unchangedSinceSnapshotId {
             lines.append("# img_dedup: unchanged_since=\(prevId) (dHash=\(imageHash ?? "-"), base64 omitted to save tokens)")
         } else if let som = annotatedScreenshotPath {

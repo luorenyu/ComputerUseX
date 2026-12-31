@@ -15,6 +15,10 @@ public final class DaemonAppCoordinator: ObservableObject, @unchecked Sendable {
     @Published public var miniPiPPreviewMode: Bool = true
     @Published public var interactiveAppConsent: Bool = AuditAndSecurityGuard.shared.loadConfig().interactiveAppConsent
 
+    public var appVersionString: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? MCPServer.serverVersion
+    }
+
     private let ipcServer = UnixSocketIPC()
     private var timer: Timer?
 
@@ -290,6 +294,16 @@ private struct MenuBarPopupContentView: View {
                     Text("ComputerUseX")
                         .font(.system(size: 14, weight: .bold, design: .rounded))
                         .foregroundColor(.white)
+                    Text("v\(coordinator.appVersionString)")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundColor(GeminiPalette.textSkyBright)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule()
+                                .fill(GeminiPalette.blue.opacity(0.22))
+                                .overlay(Capsule().strokeBorder(GeminiPalette.textSkyBright.opacity(0.32), lineWidth: 0.7))
+                        )
                     Spacer()
 
                     // High-contrast status pill

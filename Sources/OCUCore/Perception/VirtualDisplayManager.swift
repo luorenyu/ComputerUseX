@@ -171,17 +171,18 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         }
     }
 
-    /// Finds the topmost large on-screen window (e.g. `Antigravity`) that can act as a visual shield/cover
+    /// Finds the topmost large on-screen window (e.g. `Antigravity` or `飞书`) that can act as a visual shield/cover
     /// so a background target window on the same display can be positioned directly underneath it in Z-order.
     public func resolveForegroundCoverWindow(
         excludingPid targetPid: Int32,
-        onDisplay requiredDisplayID: CGDirectDisplayID? = nil
+        onDisplay requiredDisplayID: CGDirectDisplayID? = nil,
+        preferredFrontPid: Int32? = nil
     ) -> (pid: Int32, windowID: UInt32, bounds: ScreenRect, appName: String, displayID: CGDirectDisplayID)? {
         guard let onScreen = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return nil
         }
         let selfPid = ProcessInfo.processInfo.processIdentifier
-        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let frontPid = preferredFrontPid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
 
         var candidates: [(pid: Int32, windowID: UInt32, bounds: ScreenRect, appName: String, displayID: CGDirectDisplayID)] = []
         for dict in onScreen {
@@ -205,7 +206,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                 width: Double(b["Width"] ?? 0),
                 height: Double(b["Height"] ?? 0)
             )
-            guard rect.width >= 600, rect.height >= 450 else { continue }
+            guard rect.width >= 450, rect.height >= 320 else { continue }
             let disp = displayID(for: rect)
             if let reqDisp = requiredDisplayID, disp != reqDisp {
                 continue
@@ -220,13 +221,23 @@ public final class VirtualDisplayManager: @unchecked Sendable {
     }
 
     /// Display-aware non-intrusive window placement:
-    /// 1. If `pid`'s window is on a DIFFERENT display from the user's active foreground window (e.g. `Antigravity`),
+    /// 1. If `pid`'s window is on a DIFFERENT display from the user's active foreground window (e.g. `Antigravity` / `飞书`),
     ///    it NEVER drags the window across displays or alters its size/position — it leaves it in place on that secondary display.
     /// 2. If `pid`'s window is on the SAME display as the user's active foreground window, it keeps the foreground
     ///    window raised on top in Z-order and only tucks `pid`'s frame if its edges would protrude outside the cover window.
-    public func tuckWindowUnderFrontmost(pid: Int32, axWindow: AXUIElement? = nil) {
+    /// 3. Accepts `preservingFrontmostApp` captured BEFORE launching/reopening `pid` so even if `pid` (such as `Finder`)
+    ///    momentarily activated itself, the user's original foreground app (`飞书` / `Antigravity`) is immediately restored on top.
+    public func tuckWindowUnderFrontmost(
+        pid: Int32,
+        axWindow: AXUIElement? = nil,
+        preservingFrontmostApp: NSRunningApplication? = nil
+    ) {
         guard pid > 0 else { return }
-        let userFrontApp = NSWorkspace.shared.frontmostApplication
+        let userFrontApp = preservingFrontmostApp ?? NSWorkspace.shared.frontmostApplication
+        let preferredFrontPid: Int32? = {
+            guard let front = userFrontApp, front.processIdentifier != pid else { return nil }
+            return front.processIdentifier
+        }()
         let appElem = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElem, 0.6)
 
@@ -234,22 +245,42 @@ public final class VirtualDisplayManager: @unchecked Sendable {
             if let explicit = axWindow { return explicit }
             return collectAllAXWindows(for: appElem).first
         }()
-        guard let win = targetWin else { return }
+        guard let win = targetWin else {
+            if let front = userFrontApp, front.processIdentifier != pid,
+               NSWorkspace.shared.frontmostApplication?.processIdentifier != front.processIdentifier {
+                front.activate()
+                raiseTopWindow(ofPid: front.processIdentifier)
+            }
+            return
+        }
+
+        let wid = AXScanner.shared.cgWindowID(for: win) ?? 0
+        if wid > 0 && !SpaceFocusMonitor.shared.isWindowOnCurrentSpace(windowID: wid, pid: pid) {
+            // Never mutate frame/z-order or raise a cover window when target is on another macOS Space.
+            if let front = userFrontApp, front.processIdentifier != pid,
+               NSWorkspace.shared.frontmostApplication?.processIdentifier != front.processIdentifier {
+                front.activate()
+            }
+            return
+        }
 
         let targetFrame = readAXWindowFrame(win)
         let targetDisp = targetFrame.map { displayID(for: $0) }
 
-        if let cover = resolveForegroundCoverWindow(excludingPid: pid) {
+        if let cover = resolveForegroundCoverWindow(excludingPid: pid, preferredFrontPid: preferredFrontPid) {
             if let tDisp = targetDisp, tDisp != cover.displayID {
                 // Target window lives on a DIFFERENT monitor from the user's active foreground window (`Antigravity`).
-                // Do NOT move it across monitors or resize it! Just ensure the user's active window and any existing
-                // top window on that secondary monitor stay above it in Z-order.
-                // The target is already on another display. Leave its frame and
-                // z-order untouched: the caller can operate it through AX
-                // without moving it into the user's active display or changing
-                // what the user is currently looking at.
+                // Do NOT move it across monitors or resize it! If another window already covers that secondary monitor,
+                // keep that secondary monitor's top window above `pid` if `pid` accidentally popped to the front.
+                if let sameDispCover = resolveForegroundCoverWindow(
+                    excludingPid: pid,
+                    onDisplay: tDisp,
+                    preferredFrontPid: preferredFrontPid
+                ) {
+                    raiseTopWindow(ofPid: sameDispCover.pid)
+                }
             } else {
-                // Target window is on the SAME monitor as the user's active foreground window (`Antigravity`).
+                // Target window is on the SAME monitor as the user's active foreground window (`飞书` / `Antigravity`).
                 let curW = targetFrame?.width ?? (cover.bounds.width - 32.0)
                 let curH = targetFrame?.height ?? (cover.bounds.height - 32.0)
                 let isAlreadyCovered: Bool = {
@@ -280,14 +311,16 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                     }
                 }
 
-                // Ensure the cover window (e.g. Antigravity) stays at Z-index #0 in front of the target window
+                // Ensure the cover window (e.g. Feishu / Antigravity) stays at Z-index #0 in front of the target window
                 raiseTopWindow(ofPid: cover.pid)
             }
         }
 
-        if let front = userFrontApp, front.processIdentifier != pid,
-           NSWorkspace.shared.frontmostApplication?.processIdentifier != front.processIdentifier {
-            front.activate()
+        if let front = userFrontApp, front.processIdentifier != pid {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier != front.processIdentifier {
+                front.activate()
+            }
+            raiseTopWindow(ofPid: front.processIdentifier)
         }
     }
 
@@ -296,9 +329,12 @@ public final class VirtualDisplayManager: @unchecked Sendable {
     /// - If the window belongs to another monitor, it unminimizes in place on that monitor without moving to the user's active screen.
     /// - If the window is on the same monitor as the user's active app, it stays occluded underneath the active window.
     @discardableResult
-    public func ensureWindowUnminimizedInBackground(pid: Int32) -> Bool {
+    public func ensureWindowUnminimizedInBackground(
+        pid: Int32,
+        preservingFrontmostApp: NSRunningApplication? = nil
+    ) -> Bool {
         guard pid > 0 else { return false }
-        let userFrontApp = NSWorkspace.shared.frontmostApplication
+        let userFrontApp = preservingFrontmostApp ?? NSWorkspace.shared.frontmostApplication
         var changed = false
         if let runningApp = NSRunningApplication(processIdentifier: pid), runningApp.isHidden {
             runningApp.unhide()
@@ -309,7 +345,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         let windows = collectAllAXWindows(for: appElem)
         guard !windows.isEmpty else {
             if changed {
-                tuckWindowUnderFrontmost(pid: pid)
+                tuckWindowUnderFrontmost(pid: pid, preservingFrontmostApp: userFrontApp)
             }
             return changed
         }
@@ -323,7 +359,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         }
         if hasUnminimizedWindow {
             if changed {
-                tuckWindowUnderFrontmost(pid: pid, axWindow: windows.first)
+                tuckWindowUnderFrontmost(pid: pid, axWindow: windows.first, preservingFrontmostApp: userFrontApp)
             }
             return changed
         }
@@ -333,7 +369,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
             AXUIElementSetAttributeValue(firstWin, kAXMainAttribute as CFString, kCFBooleanTrue)
             changed = true
             Thread.sleep(forTimeInterval: 0.22)
-            tuckWindowUnderFrontmost(pid: pid, axWindow: firstWin)
+            tuckWindowUnderFrontmost(pid: pid, axWindow: firstWin, preservingFrontmostApp: userFrontApp)
             if let front = userFrontApp, front.processIdentifier != pid,
                NSWorkspace.shared.frontmostApplication?.processIdentifier != front.processIdentifier {
                 front.activate()

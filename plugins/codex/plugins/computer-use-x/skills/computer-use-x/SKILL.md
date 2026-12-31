@@ -26,10 +26,14 @@ You can call the **`cux_*` MCP tools** (`cux_snapshot`, `cux_click`, `cux_type`,
    cux type @e5 "来自 Codex + ComputerUseX 的自动化消息" --clear --submit
 
    # Or execute multiple steps in one atomic batch:
-   cux batch "click @e3" "type '文件传输助手' --submit" "wait --timeout 0.8" "snapshot --app WeChat --compact"
+    cux batch "click @e3" "snapshot --app com.tencent.xinWeChat --compact"
    ```
 3. **Finalize Task & Close Preview Window (`cux bill --finish`)**:
    When the task is complete, ALWAYS finalize the session bill so the bottom-right Live PiP window closes cleanly:
    ```bash
-   cux bill --finish --agent "Codex"
-   ```
+    cux bill --finish --agent "Codex"
+    ```
+
+## WeChat Contact Search
+
+Snapshot the main window of `com.tencent.xinWeChat` and identify the **top-left search field** by position and native AX role. With a fresh AX ref, use `cux type @eN "Bart" --clear --require-focus` (MCP: `clear: true`, `require_focus: true`). Do not use targetless input, `--force`, `--submit`, or Return. Verify the keyword in that field and inspect the loaded results list in a fresh snapshot of the same window. `query` only filters what is visible; an initial zero match is not a contact search. For OCR-only inputs or an unverified action, ask the user to open and fill search manually; do not switch desktops or type into the composer.

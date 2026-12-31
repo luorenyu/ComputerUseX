@@ -1,4 +1,11 @@
 import Foundation
+
+public enum PostActionVerificationPolicy: String, Codable, Sendable {
+    case frameFirst
+    case incremental
+    case full
+}
+import AppKit
 import CoreGraphics
 import ApplicationServices
 
@@ -11,6 +18,7 @@ public final class ElementSnapshotStore: @unchecked Sendable {
     private var lastImageHash: UInt64 = 0
     private var lastImageSnapshotId: String? = nil
     private var lastImagePid: Int32 = 0
+    private var lastMetrics: PerceptionMetrics? = nil
 
     public var cacheDirectory: URL {
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -40,6 +48,9 @@ public final class ElementSnapshotStore: @unchecked Sendable {
         includeBase64: Bool = false
     ) throws -> SnapshotResult {
         try AuditAndSecurityGuard.shared.verifyAppAllowed(appName: appName)
+        let perceptionStart = Date()
+        let userFrontApp = NSWorkspace.shared.frontmostApplication
+        let preserveFocus = !focusFirst || MouseController.shared.useVirtualCursorByDefault
 
         if focusFirst, let targetApp = appName, !targetApp.isEmpty {
             _ = try? AppWorkspaceController.shared.focusOrLaunchApp(
@@ -54,7 +65,7 @@ public final class ElementSnapshotStore: @unchecked Sendable {
 
         // 1. Scan Accessibility Tree. If the target app is not running yet, or is minimized in the Dock (`Cmd+M`)
         //    or closed (`Cmd+W`), automatically launch/unminimize it in the background and tuck its window
-        //    directly underneath the user's active foreground window (e.g. `Antigravity`).
+        //    directly underneath the user's active foreground window (e.g. `Antigravity` / `飞书`).
         var axScan = AXScanner.shared.scanApplication(
             appNameFilter: appName,
             preferredWindowID: preferredWindowID,
@@ -75,12 +86,12 @@ public final class ElementSnapshotStore: @unchecked Sendable {
                 }
             } else if axScan.windowFrame == nil || VirtualDisplayManager.shared.isAppMinimizedOrHidden(pid: axScan.pid) {
                 // Target app is running in Dock (0 windows or minimized via Cmd+M / hidden via Cmd+H) ->
-                // unminimize/reopen and tuck underneath the user's active foreground window (e.g. Antigravity)!
-                let preserveFocus = !focusFirst || MouseController.shared.useVirtualCursorByDefault
+                // unminimize/reopen and tuck underneath the user's active foreground window (e.g. Antigravity / 飞书)!
                 if AppWorkspaceController.shared.reopenAppWindowIfNeeded(
                     pid: axScan.pid,
                     appName: axScan.appName.isEmpty ? targetApp : axScan.appName,
-                    preserveUserFocus: preserveFocus
+                    preserveUserFocus: preserveFocus,
+                    preservingFrontmostApp: userFrontApp
                 ) {
                     axScan = AXScanner.shared.scanApplication(
                         appNameFilter: appName,
@@ -89,8 +100,18 @@ public final class ElementSnapshotStore: @unchecked Sendable {
                     )
                 }
             }
+            if preserveFocus,
+               let front = userFrontApp,
+               axScan.pid > 0,
+               front.processIdentifier != axScan.pid,
+               NSWorkspace.shared.frontmostApplication?.processIdentifier != front.processIdentifier {
+                front.activate()
+            }
         } else if focusFirst && !MouseController.shared.useVirtualCursorByDefault && axScan.pid > 0 {
-            if VirtualDisplayManager.shared.ensureWindowUnminimizedInBackground(pid: axScan.pid) {
+            if VirtualDisplayManager.shared.ensureWindowUnminimizedInBackground(
+                pid: axScan.pid,
+                preservingFrontmostApp: userFrontApp
+            ) {
                 axScan = AXScanner.shared.scanApplication(
                     appNameFilter: appName,
                     preferredWindowID: preferredWindowID,
@@ -154,8 +175,19 @@ public final class ElementSnapshotStore: @unchecked Sendable {
         }
 
         // 2. Capture the target window (or display if !windowOnly) if OCR, SoM, or outputPath is requested
-        let needsScreenImage = enableOCR || enableSoM || (outputPath != nil) || includeBase64 || (axElements.count < 12)
+        let axDoneDate = Date()
+        let axScanMs = Int(axDoneDate.timeIntervalSince(perceptionStart) * 1000)
+        var captureMs = 0
+        var ocrMs = 0
+        var somMs = 0
+
+        // AX-rich native applications expose enough semantic information to
+        // avoid the expensive Vision path unless explicitly requested.
+        let isLikelyCanvas = axElements.contains { $0.role.lowercased().contains("web") || $0.role.lowercased().contains("canvas") }
+        let autoOCR = enableOCR && (axElements.count < 12 || isLikelyCanvas)
+        let needsScreenImage = autoOCR || enableSoM || (outputPath != nil) || includeBase64 || (axElements.count < 12)
         if needsScreenImage {
+            let capStart = Date()
             if let capture = try? ScreenCaptureService.shared.captureDisplayImage(
                 for: axScan.windowFrame,
                 pid: axScan.pid,
@@ -166,10 +198,12 @@ public final class ElementSnapshotStore: @unchecked Sendable {
                 displayBounds = capture.logicalBounds
                 scaleFactor = capture.scaleFactor
             }
+            captureMs = Int(Date().timeIntervalSince(capStart) * 1000)
         }
 
         // 3. Run Apple Vision OCR supplemental detection if requested or AX elements are sparse
-        if (enableOCR || axElements.count < 12), let img = capturedImage {
+        if (autoOCR || axElements.count < 12), let img = capturedImage {
+            let ocrStart = Date()
             var candidates = VisionOCRScanner.shared.recognizeTextElements(
                 in: img,
                 screenBounds: displayBounds,
@@ -188,6 +222,7 @@ public final class ElementSnapshotStore: @unchecked Sendable {
             let merged = VisionOCRScanner.mergeElements(axElements: axElements, ocrCandidates: candidates)
             ocrElements = merged.filter { $0.source == .ocr }
             axElements = merged.filter { $0.source == .ax }
+            ocrMs = Int(Date().timeIntervalSince(ocrStart) * 1000)
         }
 
         let allElements = axElements + ocrElements
@@ -220,6 +255,7 @@ public final class ElementSnapshotStore: @unchecked Sendable {
             lock.unlock()
 
             if enableSoM {
+                let somStart = Date()
                 if let annotated = SoMAnnotator.shared.annotateImage(
                     img,
                     elements: allElements,
@@ -234,6 +270,7 @@ public final class ElementSnapshotStore: @unchecked Sendable {
                         base64String = pngData.base64EncodedString()
                     }
                 }
+                somMs = Int(Date().timeIntervalSince(somStart) * 1000)
             } else if let customOut = outputPath {
                 try? ScreenCaptureService.shared.savePNG(img, to: customOut)
                 rawPath = customOut
@@ -267,6 +304,21 @@ public final class ElementSnapshotStore: @unchecked Sendable {
         )
 
         saveSnapshot(snapshot)
+        let metrics = PerceptionMetrics(
+            snapshotId: newSnapshotId,
+            axScanMs: axScanMs,
+            captureMs: captureMs,
+            ocrMs: ocrMs,
+            somMs: somMs,
+            totalMs: Int(Date().timeIntervalSince(perceptionStart) * 1000),
+            axCount: axElements.count,
+            ocrCount: ocrElements.count,
+            domCount: nil,
+            imageDeduplicated: isDeduplicated
+        )
+        lock.lock()
+        lastMetrics = metrics
+        lock.unlock()
         if let wid = axScan.windowID, wid > 0, axScan.pid > 0 {
             KillSwitchMonitor.shared.emitHUDEvent(
                 .pipTargetWindow(
@@ -307,6 +359,12 @@ public final class ElementSnapshotStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return snapshotsByPid[pid]
+    }
+
+    public func latestPerceptionMetrics() -> PerceptionMetrics? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastMetrics
     }
 
     public func currentSnapshot() -> SnapshotResult? {
@@ -417,10 +475,50 @@ public final class ElementSnapshotStore: @unchecked Sendable {
     /// Computes a compact, bounded post-action AX diff so the LLM immediately sees what changed
     /// after a click/type/press/scroll without needing a separate full `snapshot` round-trip.
     public func computePostActionDiff(preferredPid: Int32? = nil) -> String? {
+        computePostActionDiffWithDetail(preferredPid: preferredPid)?.summary
+    }
+
+    /// Prefer the live desktop stream for post-action verification. A stable
+    /// frame returns immediately; only a detected visual transition falls back
+    /// to the existing AX diff, preserving accuracy for real UI changes.
+    public func computePostActionDiffFrameFirst(preferredPid: Int32? = nil, policy: PostActionVerificationPolicy = .frameFirst) -> (diff: PostActionDiffResult?, metrics: FrameVerificationMetrics)? {
+        if policy == .full {
+            return (computePostActionDiffWithDetail(preferredPid: preferredPid), FrameVerificationMetrics(mode: "full-ax", elapsedMs: 0, changed: true, animating: false))
+        }
+        let stream = DesktopFrameStream.shared
+        guard let current = stream.buffer.latest,
+              let previous = stream.buffer.frame(before: current.sequence) else {
+            return nil
+        }
+        let transition = FrameDiffEngine.transition(from: previous, to: current)
+        let metrics = FrameVerificationMetrics(
+            mode: transition.changed ? (policy == .incremental ? "frame-diff+incremental-ax" : "frame-diff+ax-fallback") : "frame-diff",
+            elapsedMs: Int(transition.elapsedMilliseconds.rounded()),
+            changed: transition.changed,
+            animating: transition.isAnimating
+        )
+        guard transition.changed else {
+            let snap = currentSnapshot()
+            return (PostActionDiffResult(summary: "frame-diff: unchanged",
+                                          afterAppName: snap?.activeApp ?? "",
+                                          afterWindowTitle: snap?.windowTitle,
+                                          afterScreenSignature: nil,
+                                          afterScreenSummary: nil,
+                                          addedCount: 0, changedCount: 0,
+                                          removedCount: 0, focusedDescription: nil,
+                                          addedElementSamples: []), metrics)
+        }
+        return (computePostActionDiffWithDetail(preferredPid: preferredPid), metrics)
+    }
+
+    /// Computes both the compact post-action AX diff string and structured UI transition telemetry.
+    public func computePostActionDiffWithDetail(preferredPid: Int32? = nil) -> PostActionDiffResult? {
         guard AuditAndSecurityGuard.shared.loadConfig().autoPostActionDiff else {
             return nil
         }
         let prevSnap = currentSnapshot()
+        // DOM snapshots have no AX baseline to diff against; callers re-run `snapshot` to observe the page.
+        if prevSnap?.domCount != nil { return nil }
         let targetAppName: String? = {
             if let pid = preferredPid, pid > 0,
                let running = AppWorkspaceController.shared.listRunningApps().first(where: { $0.pid == pid }) {
@@ -438,20 +536,30 @@ public final class ElementSnapshotStore: @unchecked Sendable {
         guard axScan.pid > 0 else { return nil }
 
         var parts: [String] = []
+        var focusedDesc: String? = nil
         if let foc = axScan.elements.first(where: { $0.focused }) {
             let valDesc = (foc.value != nil && !foc.value!.isEmpty) ? "='\(foc.value!.prefix(30))'" : ""
-            parts.append("focus:\(foc.ref)[\(foc.role):\(foc.label.prefix(24))\(valDesc)]")
+            let desc = "focus:\(foc.ref)[\(foc.role):\(foc.label.prefix(24))\(valDesc)]"
+            parts.append(desc)
+            focusedDesc = desc
         }
+
+        var changedCount = 0
+        var addedCount = 0
+        var removedCount = 0
+        var addedSamples: [String] = []
 
         if let prev = prevSnap, prev.activePid == axScan.pid {
             let prevByLabelRole = Dictionary(
-                 prev.elements.map { ("\($0.role)|\($0.label)", $0.value ?? "") },
+                prev.elements.map { ("\($0.role)|\($0.label)", $0.value ?? "") },
                 uniquingKeysWith: { first, _ in first }
             )
+            var currentKeys = Set<String>()
             var changed: [String] = []
             var added: [String] = []
             for el in axScan.elements {
                 let key = "\(el.role)|\(el.label)"
+                currentKeys.insert(key)
                 if let oldVal = prevByLabelRole[key] {
                     let newVal = el.value ?? ""
                     if oldVal != newVal && !newVal.isEmpty {
@@ -461,8 +569,16 @@ public final class ElementSnapshotStore: @unchecked Sendable {
                     let cx = Int(el.centerPoint.x.rounded())
                     let cy = Int(el.centerPoint.y.rounded())
                     added.append("+\(el.ref)|\(el.role)|\(cx),\(cy)|\(el.label.prefix(24))")
+                    if addedSamples.count < 6 && !el.label.isEmpty {
+                        addedSamples.append("\(el.role):\(el.label.prefix(24))")
+                    }
                 }
             }
+            for prevKey in prevByLabelRole.keys where !currentKeys.contains(prevKey) {
+                removedCount += 1
+            }
+            changedCount = changed.count
+            addedCount = added.count
             if !changed.isEmpty {
                 parts.append("changed: " + changed.prefix(4).joined(separator: ", "))
             }
@@ -471,10 +587,27 @@ public final class ElementSnapshotStore: @unchecked Sendable {
             }
         }
 
+        let afterFingerprint = ScreenFingerprint.compute(
+            appName: axScan.appName,
+            windowTitle: axScan.windowTitle,
+            elements: axScan.elements
+        )
+
         // IMPORTANT: Do NOT overwrite `latestSnapshot` or `AXScanner.shared.liveElementMap` here!
         // Keeping `@e1..@eN` stable across multi-step click/type sequences ensures that an Agent
         // referencing multiple `@e` IDs from a single `cux snapshot` never hits shifted indices.
-        return parts.isEmpty ? nil : parts.joined(separator: " | ")
+        return PostActionDiffResult(
+            summary: parts.isEmpty ? nil : parts.joined(separator: " | "),
+            afterAppName: axScan.appName,
+            afterWindowTitle: axScan.windowTitle,
+            afterScreenSignature: afterFingerprint.signature,
+            afterScreenSummary: afterFingerprint.summary,
+            addedCount: addedCount,
+            changedCount: changedCount,
+            removedCount: removedCount,
+            focusedDescription: focusedDesc,
+            addedElementSamples: addedSamples
+        )
     }
 
     private func loadFromDiskIfNeeded() {

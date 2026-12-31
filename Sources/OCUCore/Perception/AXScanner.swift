@@ -449,6 +449,90 @@ public final class AXScanner: @unchecked Sendable {
         return false
     }
 
+    /// Accessibility role of the focused element of `pid` (`"none"` when nothing is focused, `nil` when AX is unreachable).
+    public func focusedElementRole(pid: Int32) -> String? {
+        guard pid > 0 else { return nil }
+        let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, 0.5)
+        var focusedRef: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRef)
+        if status == .noValue { return "none" }
+        guard status == .success, let foc = focusedRef, CFGetTypeID(foc) == AXUIElementGetTypeID() else { return nil }
+        var roleRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(foc as! AXUIElement, kAXRoleAttribute as CFString, &roleRef) == .success,
+              let role = roleRef as? String else { return "none" }
+        return role
+    }
+
+    static func isEditableTextRole(_ role: String?) -> Bool {
+        guard let role else { return false }
+        return ["AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"].contains(role)
+    }
+
+    /// This path never falls back to posting keys or pasting into whichever field happens to be focused.
+    func replaceValueWithVerifiedFocus(of target: UIElementRef, text: String) throws {
+        let noFocus = OCUError(
+            code: .noFocusedField,
+            message: "Could not confirm an editable native field at \(target.ref); no text was entered.",
+            recoveryHint: "Take a fresh snapshot of the intended field. If it is only visible through OCR, ask the user to focus and fill it manually."
+        )
+        let pid = target.pid
+        guard target.source == .ax, target.enabled, pid > 0,
+              let windowID = target.windowID, windowID > 0,
+              let element = resolveLiveAXElement(for: target.ref, pid: pid) else { throw noFocus }
+        var elementPid: pid_t = 0
+        var settable: DarwinBoolean = false
+        guard AXUIElementGetPid(element, &elementPid) == .success, elementPid == pid,
+              let window: AXUIElement = copyAttribute(element, kAXWindowAttribute as String),
+              cgWindowID(for: window) == windowID,
+              let role = copyStringAttribute(element, kAXRoleAttribute as String),
+              Self.isEditableTextRole(role),
+              normalizeRole(role: role, subrole: copyStringAttribute(element, kAXSubroleAttribute as String)) == target.role,
+              AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success,
+              settable.boolValue else { throw noFocus }
+
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        func hasTargetFocus() -> Bool {
+            guard let focused: AXUIElement = copyAttribute(app, kAXFocusedUIElementAttribute as String) else { return false }
+            return CFEqual(focused, element)
+        }
+        if !hasTargetFocus() {
+            _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            // Some native search fields update focusedUIElement asynchronously.
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        try Self.replaceConfirmedValue(
+            text,
+            hasFocus: hasTargetFocus,
+            write: {
+                AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, text as CFTypeRef) == .success
+            },
+            readBack: {
+                for attempt in 0..<3 {
+                    if attempt > 0 { Thread.sleep(forTimeInterval: 0.03) }
+                    let value: String? = self.copyAttribute(element, kAXValueAttribute as String)
+                    if value == text { return value }
+                }
+                return nil
+            }
+        )
+    }
+
+    static func replaceConfirmedValue(
+        _ text: String, hasFocus: () -> Bool, write: () -> Bool, readBack: () -> String?
+    ) throws {
+        guard hasFocus() else {
+            throw OCUError(code: .noFocusedField, message: "The intended field is not focused; no text was entered.",
+                           recoveryHint: "Do not submit. Take a fresh snapshot or ask the user to fill the search field manually.")
+        }
+        try KillSwitchMonitor.shared.verifySafeToProceed()
+        guard write(), readBack() == text else {
+            throw OCUError(code: .inputUnverified, message: "Could not verify the requested value in the intended field.",
+                           recoveryHint: "Inspect the field before retrying. Do not press Return.")
+        }
+    }
+
     /// Selects all text (`CFRange(0, utf16.count)`) in the currently focused accessibility element of `pid`.
     /// This ensures `cmd+a` and `--clear` work reliably in background Electron/Chromium/AppKit windows that
     /// do not own the active macOS menu bar (`performKeyEquivalent:`).
@@ -514,6 +598,62 @@ public final class AXScanner: @unchecked Sendable {
 
         if let pasteItem = searchPasteItem(menuBar, depth: 0) {
             return AXUIElementPerformAction(pasteItem, kAXPressAction as CFString) == .success
+        }
+        return false
+    }
+
+    /// Invokes the target application's native "New Window / 新建访达窗口" (`Cmd+N`) menu item via Accessibility
+    /// (`kAXPressAction`). For always-running shell apps like Finder (`com.apple.finder`), `/usr/bin/open -g -b com.apple.finder`
+    /// either fails to open a folder window when 0 windows exist or triggers `rapp` foreground activation; pressing
+    /// the File -> New Finder Window menu item via AX creates a window cleanly without TCC AppleEvents popups or focus theft.
+    @discardableResult
+    public func performMenuItemNewWindow(pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
+        let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, 0.6)
+        var menuBarRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
+              let menuBarObj = menuBarRef,
+              CFGetTypeID(menuBarObj) == AXUIElementGetTypeID() else {
+            return false
+        }
+        let menuBar = menuBarObj as! AXUIElement
+
+        let exactTitles: Set<String> = [
+            "新建访达窗口", "new finder window", "新建窗口", "new window"
+        ]
+
+        func searchNewWindowItem(_ element: AXUIElement, depth: Int) -> AXUIElement? {
+            if depth > 5 { return nil }
+            let role = copyStringAttribute(element, kAXRoleAttribute as String) ?? ""
+            if role == "AXMenuItem" {
+                let enabled = copyBoolAttribute(element, kAXEnabledAttribute as String) ?? true
+                if enabled {
+                    let title = (copyStringAttribute(element, kAXTitleAttribute as String) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                    if exactTitles.contains(title) {
+                        return element
+                    }
+                    let cmdChar = copyStringAttribute(element, kAXMenuItemCmdCharAttribute as String)?.uppercased() ?? ""
+                    let cmdMods: Int = copyAttribute(element, kAXMenuItemCmdModifiersAttribute as String) ?? 0
+                    // cmdMods == 0 means plain Command (no Shift/Option/Control), i.e. Cmd+N (not Cmd+Shift+N "New Folder")
+                    if cmdChar == "N" && cmdMods == 0 && !title.contains("文件夹") && !title.contains("folder") {
+                        return element
+                    }
+                }
+            }
+            let children: [AXUIElement] = copyAttribute(element, kAXChildrenAttribute as String) ?? []
+            for child in children {
+                if let found = searchNewWindowItem(child, depth: depth + 1) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        if let item = searchNewWindowItem(menuBar, depth: 0) {
+            return AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
         }
         return false
     }
@@ -703,107 +843,117 @@ public final class AXScanner: @unchecked Sendable {
         }
     }
 
-    /// Finds an enabled Send / Submit button inside `pid`'s main window
-    /// and triggers `kAXPressAction` directly so `--submit` works reliably across macOS Spaces.
-    public func pressSendButton(pid: Int32) -> Bool {
-        guard pid > 0 else { return false }
+    /// Locates an enabled Send / Submit button inside `pid`'s main window along with its frame and label.
+    public func findEnabledSendButton(pid: Int32) -> (element: AXUIElement, frame: ScreenRect?, label: String)? {
+        guard pid > 0 else { return nil }
+        func describe(_ el: AXUIElement) -> (element: AXUIElement, frame: ScreenRect?, label: String) {
+            let label = copyStringAttribute(el, kAXTitleAttribute as String)
+                ?? copyStringAttribute(el, kAXDescriptionAttribute as String)
+                ?? "发送"
+            return (el, copyFrame(el), label)
+        }
+
+        lock.lock()
+        let pidMap = liveElementMapByPid[pid] ?? liveElementMap
+        lock.unlock()
+        for (_, el) in pidMap {
+            if self.isEnabledSendButton(el) {
+                return describe(el)
+            }
+        }
+
+        let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, 0.8)
+
+        if let focEl: AXUIElement = copyAttribute(axApp, kAXFocusedUIElementAttribute as String) {
+            var curr: AXUIElement? = focEl
+            for _ in 0..<4 {
+                guard let c = curr else { break }
+                if let children: [AXUIElement] = copyAttribute(c, kAXChildrenAttribute as String) {
+                    for child in children.reversed() {
+                        if self.isEnabledSendButton(child) {
+                            return describe(child)
+                        }
+                    }
+                }
+                curr = copyAttribute(c, kAXParentAttribute as String)
+            }
+        }
+
+        var candidateWins: [AXUIElement] = []
+        if let wins: [AXUIElement] = copyAttribute(axApp, kAXWindowsAttribute as String) {
+            candidateWins.append(contentsOf: wins.filter { !self.isOverlayHelperWindow($0) })
+        }
+        for attr in [kAXMainWindowAttribute as String, kAXFocusedWindowAttribute as String] {
+            if let w: AXUIElement = copyAttribute(axApp, attr),
+               !self.isOverlayHelperWindow(w),
+               !candidateWins.contains(where: { CFHash($0) == CFHash(w) }) {
+                candidateWins.insert(w, at: 0)
+            }
+        }
+        if let focEl: AXUIElement = copyAttribute(axApp, kAXFocusedUIElementAttribute as String) {
+            if let focWin: AXUIElement = copyAttribute(focEl, kAXWindowAttribute as String),
+               !self.isOverlayHelperWindow(focWin),
+               !candidateWins.contains(where: { CFHash($0) == CFHash(focWin) }) {
+                candidateWins.insert(focWin, at: 0)
+            } else {
+                var curr: AXUIElement? = focEl
+                for _ in 0..<24 {
+                    guard let c = curr else { break }
+                    if copyStringAttribute(c, kAXRoleAttribute as String) == "AXWindow" {
+                        if !self.isOverlayHelperWindow(c),
+                           !candidateWins.contains(where: { CFHash($0) == CFHash(c) }) {
+                            candidateWins.insert(c, at: 0)
+                        }
+                        break
+                    }
+                    curr = copyAttribute(c, kAXParentAttribute as String)
+                }
+            }
+        }
+        if candidateWins.isEmpty {
+            for w in discoverWindowsViaRemoteToken(pid: pid) {
+                if !self.isOverlayHelperWindow(w),
+                   !candidateWins.contains(where: { CFHash($0) == CFHash(w) }) {
+                    candidateWins.append(w)
+                }
+            }
+        }
+        guard let win = candidateWins.first else { return nil }
+        var found: AXUIElement? = nil
+        func walk(_ el: AXUIElement, depth: Int) {
+            if depth > 25 || found != nil { return }
+            if self.isEnabledSendButton(el) {
+                found = el
+                return
+            }
+            if let children: [AXUIElement] = copyAttribute(el, kAXChildrenAttribute as String) {
+                for child in children.reversed() {
+                    walk(child, depth: depth + 1)
+                    if found != nil { return }
+                }
+            }
+        }
+        walk(win, depth: 0)
+        return found.map(describe)
+    }
+
+    public func pressAXElement(_ element: AXUIElement, pid: Int32) -> Bool {
         let wid = SyntheticFocusEnforcer.shared.pinnedWindowID(forPid: pid) ?? 0
         return SpaceFocusMonitor.shared.traceSubStep(
             "AXScanner.pressSendButton",
             targetPid: pid,
             windowID: wid
         ) {
-            // Fast Path 1: Check the live AX element map from the most recent snapshot for `pid`.
-            lock.lock()
-            let pidMap = liveElementMapByPid[pid] ?? liveElementMap
-            lock.unlock()
-            for (_, el) in pidMap {
-                if self.isEnabledSendButton(el) {
-                    if AXUIElementPerformAction(el, kAXPressAction as CFString) == .success {
-                        return true
-                    }
-                }
-            }
-
-            let axApp = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(axApp, 0.8)
-
-            // Fast Path 2: Check siblings of `kAXFocusedUIElementAttribute` (the focused text input often sits inside
-            // a composer container whose sibling is the Send / Submit button)
-            if let focEl: AXUIElement = copyAttribute(axApp, kAXFocusedUIElementAttribute as String) {
-                var curr: AXUIElement? = focEl
-                for _ in 0..<4 {
-                    guard let c = curr else { break }
-                    if let children: [AXUIElement] = copyAttribute(c, kAXChildrenAttribute as String) {
-                        for child in children.reversed() {
-                            if self.isEnabledSendButton(child) {
-                                if AXUIElementPerformAction(child, kAXPressAction as CFString) == .success {
-                                    return true
-                                }
-                            }
-                        }
-                    }
-                    curr = copyAttribute(c, kAXParentAttribute as String)
-                }
-            }
-
-            var candidateWins: [AXUIElement] = []
-            if let wins: [AXUIElement] = copyAttribute(axApp, kAXWindowsAttribute as String) {
-                candidateWins.append(contentsOf: wins.filter { !self.isOverlayHelperWindow($0) })
-            }
-            for attr in [kAXMainWindowAttribute as String, kAXFocusedWindowAttribute as String] {
-                if let w: AXUIElement = copyAttribute(axApp, attr),
-                   !self.isOverlayHelperWindow(w),
-                   !candidateWins.contains(where: { CFHash($0) == CFHash(w) }) {
-                    candidateWins.insert(w, at: 0)
-                }
-            }
-            if let focEl: AXUIElement = copyAttribute(axApp, kAXFocusedUIElementAttribute as String) {
-                if let focWin: AXUIElement = copyAttribute(focEl, kAXWindowAttribute as String),
-                   !self.isOverlayHelperWindow(focWin),
-                   !candidateWins.contains(where: { CFHash($0) == CFHash(focWin) }) {
-                    candidateWins.insert(focWin, at: 0)
-                } else {
-                    var curr: AXUIElement? = focEl
-                    for _ in 0..<24 {
-                        guard let c = curr else { break }
-                        if copyStringAttribute(c, kAXRoleAttribute as String) == "AXWindow" {
-                            if !self.isOverlayHelperWindow(c),
-                               !candidateWins.contains(where: { CFHash($0) == CFHash(c) }) {
-                                candidateWins.insert(c, at: 0)
-                            }
-                            break
-                        }
-                        curr = copyAttribute(c, kAXParentAttribute as String)
-                    }
-                }
-            }
-            if candidateWins.isEmpty {
-                for w in discoverWindowsViaRemoteToken(pid: pid) {
-                    if !self.isOverlayHelperWindow(w),
-                       !candidateWins.contains(where: { CFHash($0) == CFHash(w) }) {
-                        candidateWins.append(w)
-                    }
-                }
-            }
-            guard let win = candidateWins.first else { return false }
-            var pressed = false
-            func walk(_ el: AXUIElement, depth: Int) {
-                if depth > 25 || pressed { return }
-                if self.isEnabledSendButton(el) {
-                    pressed = (AXUIElementPerformAction(el, kAXPressAction as CFString) == .success)
-                    return
-                }
-                if let children: [AXUIElement] = copyAttribute(el, kAXChildrenAttribute as String) {
-                    for child in children.reversed() {
-                        walk(child, depth: depth + 1)
-                        if pressed { return }
-                    }
-                }
-            }
-            walk(win, depth: 0)
-            return pressed
+            AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
         }
+    }
+
+    /// Finds an enabled Send / Submit button inside `pid`'s main window
+    /// and triggers `kAXPressAction` directly so `--submit` works reliably across macOS Spaces.
+    public func pressSendButton(pid: Int32) -> Bool {
+        guard let match = findEnabledSendButton(pid: pid) else { return false }
+        return pressAXElement(match.element, pid: pid)
     }
 
     /// Performs secondary AX actions (`AXShowMenu`, `AXIncrement`, `AXDecrement`, `AXPick`, `AXCancel`) on an element.

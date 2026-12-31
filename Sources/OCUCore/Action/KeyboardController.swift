@@ -89,11 +89,15 @@ public final class KeyboardController: @unchecked Sendable {
             .statusPill(title: "⌨️ 按键 \(combo)", subtitle: nil)
         )
 
+        let userFrontmostApp = NSWorkspace.shared.frontmostApplication
         let targetPid = resolveTargetPid(forVirtualMode: isVirtual)
         if flags == .maskCommand && keyCode == 0, let pid = targetPid, pid > 0 {
             AXScanner.shared.selectAllInFocusedElement(pid: pid)
         }
         postKeyCode(keyCode, flags: flags, targetPid: targetPid)
+        // Preserve the user's foreground app. Background/process-targeted key
+        // delivery should not activate the target as a normal fallback.
+        _ = userFrontmostApp // preserve context for telemetry; never activate a target as a key fallback
         let ms = Int(Date().timeIntervalSince(startTime) * 1000)
         KillSwitchMonitor.shared.logAction("⌨️ Pressed \(combo)")
         return ActionOutcome(
@@ -113,7 +117,9 @@ public final class KeyboardController: @unchecked Sendable {
         clearFirst: Bool = false,
         submit: Bool = false,
         imagePath: String? = nil,
-        virtualCursor: Bool? = nil
+        virtualCursor: Bool? = nil,
+        force: Bool = false,
+        requireFocus: Bool = false
     ) throws -> ActionOutcome {
         let startTime = Date()
         let isVirtual = virtualCursor ?? MouseController.shared.useVirtualCursorByDefault
@@ -130,6 +136,25 @@ public final class KeyboardController: @unchecked Sendable {
         let hasNewlines = text.contains("\n") || text.contains("\r")
         let hasImageAttachment = (imagePath != nil && !imagePath!.isEmpty)
 
+        if requireFocus {
+            guard isVirtual, !force, !submit, clearFirst, !hasOffset, x == nil, y == nil,
+                  !hasImageAttachment, !hasNewlines, !text.isEmpty,
+                  let target, target.hasPrefix("@") else {
+                throw OCUError(code: .invalidArguments,
+                               message: "Verified input requires an explicit native field ref, --clear, and nonempty single-line text; it never submits.",
+                               recoveryHint: "Use type @eN <text> --clear --require-focus without coordinates, --submit or --force.")
+            }
+            guard let field = ElementSnapshotStore.shared.currentSnapshot()?.elements.first(where: { $0.ref == target }) else {
+                throw OCUError(code: .elementStale, message: "The target ref is not in the current snapshot.",
+                               recoveryHint: "Take a fresh snapshot of the intended window; do not reuse a ref from a different screen.")
+            }
+            try KillSwitchMonitor.shared.verifyAppAllowed(field.appName)
+            try AXScanner.shared.replaceValueWithVerifiedFocus(of: field, text: text)
+            return ActionOutcome(action: "type(ax-verified)", targetDescription: field.ref, point: field.centerPoint,
+                                 details: "focus=verified, value=verified, submit=false",
+                                 elapsedMs: Int(Date().timeIntervalSince(startTime) * 1000))
+        }
+
         let restoreUserFocusIfNeeded: (Int32?) -> Void = { pid in
             guard isVirtual,
                   let userApp = userFrontmostApp,
@@ -142,15 +167,55 @@ public final class KeyboardController: @unchecked Sendable {
             }
         }
 
+        // DOM-backed element (from a DOM-first browser snapshot): type through the page so it receives real input events.
+        if !hasImageAttachment, !text.isEmpty,
+           let targetRef = target, !targetRef.isEmpty,
+           let domEl = try? ElementSnapshotStore.shared.resolveTarget(targetRef),
+           domEl.source == .dom, let domRef = domEl.domRef {
+            do {
+                let preview = text.count > 28 ? String(text.prefix(28)) + "..." : text
+                let domOutcome = try ActionVisualChoreographer.shared.performVisualClick(
+                    at: domEl.centerPoint,
+                    targetRect: domEl.frame,
+                    targetLabel: domEl.label,
+                    statusTitle: "⌨️ [DOM输入] \"\(preview)\"",
+                    statusSubtitle: submit ? "输入后自动提交" : nil,
+                    button: .left,
+                    clickCount: 1,
+                    windowID: domEl.windowID,
+                    pid: domEl.pid,
+                    windowBounds: nil,
+                    virtualCursor: isVirtual
+                ) {
+                    try BrowserBridgeController.shared.typeIntoDOMRef(
+                        domRef, text: text, clearFirst: clearFirst, submit: submit, browser: domEl.appName
+                    )
+                }
+                return ActionOutcome(
+                    action: domOutcome.action,
+                    targetDescription: "\(domEl.ref) [\(domEl.role): \(domEl.label)]",
+                    point: domEl.centerPoint,
+                    details: domOutcome.details,
+                    elapsedMs: Int(Date().timeIntervalSince(startTime) * 1000)
+                )
+            } catch let err as OCUError where err.code == .elementStale {
+                throw err
+            } catch {
+                // DOM transport unavailable: fall through to the AX / keyboard paths.
+            }
+        }
+
         // Fast Path A: When targeting an AX text field in virtual mode with no relative offset, try setting
-        // kAXValueAttribute / kAXSelectedTextAttribute directly so background browsers/Cocoa/Electron apps
+        // kAXValueAttribute / kAXSelectedTextAttribute directly so background Cocoa/Electron apps
         // receive text (including multiline text) without stealing OS focus, switching Spaces, or touching clipboard.
-        // Skip Fast Path A only when text starts with "@" (mention popup trigger) or includes an image attachment.
+        // Skip Fast Path A for browser rich-text/textarea controls (which reject direct AXValue writes) and when text
+        // starts with "@" (mention popup trigger) or includes an image attachment.
         var attemptedNativeAXForTarget = false
         if isVirtual && !hasOffset && !text.hasPrefix("@") && !hasImageAttachment && !text.isEmpty,
            let targetRef = target, !targetRef.isEmpty,
            let el = try? ElementSnapshotStore.shared.resolveTarget(targetRef),
-           el.source == .ax {
+           el.source == .ax,
+           !(BrowserBridgeController.shared.isBrowserApp(el.appName, pid: el.pid) && el.role == "textarea") {
             let winCtx = SyntheticFocusEnforcer.shared.resolveTargetWindow(
                 at: el.centerPoint,
                 preferredPid: el.pid,
@@ -158,48 +223,56 @@ public final class KeyboardController: @unchecked Sendable {
             )
             if AXScanner.shared.resolveLiveAXElement(for: el.ref, pid: el.pid) != nil {
                 attemptedNativeAXForTarget = true
-                try MouseController.shared.moveSmoothly(
-                    to: el.centerPoint,
-                    duration: 0.16,
-                    virtualCursor: true,
-                    windowID: winCtx?.windowID,
+                let preview = text.count > 28 ? String(text.prefix(28)) + "..." : text
+                if let wc = winCtx {
+                    MouseController.shared.saveTargetContext(pid: wc.pid, windowID: wc.windowID, bounds: wc.bounds, appName: wc.appName)
+                    KillSwitchMonitor.shared.emitHUDEvent(
+                        .pipTargetWindow(pid: wc.pid, windowID: wc.windowID, appName: wc.appName, windowTitle: nil, windowBounds: wc.bounds)
+                    )
+                }
+                let nativeSetOk: Bool = try ActionVisualChoreographer.shared.performVisualClick(
+                    at: el.centerPoint,
+                    targetRect: el.frame,
+                    targetLabel: el.label,
+                    statusTitle: "⌨️ [后台输入] \"\(preview)\"",
+                    statusSubtitle: submit ? "输入后自动回车" : nil,
+                    button: .left,
+                    clickCount: 1,
+                    windowID: winCtx?.windowID ?? el.windowID,
                     pid: el.pid,
-                    label: nil
-                )
-                Thread.sleep(forTimeInterval: 0.05)
-                var nativeSetOk = AXScanner.shared.performNativeSetValue(
-                    ref: el.ref,
-                    value: text,
-                    clearFirst: clearFirst,
-                    submit: submit,
-                    pid: el.pid
-                )
-                if !nativeSetOk {
-                    _ = AXScanner.shared.performNativePress(ref: el.ref)
-                    Thread.sleep(forTimeInterval: 0.04)
-                    nativeSetOk = AXScanner.shared.performNativeSetValue(
+                    windowBounds: winCtx?.bounds,
+                    virtualCursor: true
+                ) {
+                    var ok = AXScanner.shared.performNativeSetValue(
                         ref: el.ref,
                         value: text,
                         clearFirst: clearFirst,
                         submit: submit,
                         pid: el.pid
                     )
+                    if !ok {
+                        _ = AXScanner.shared.performNativePress(ref: el.ref)
+                        Thread.sleep(forTimeInterval: 0.04)
+                        ok = AXScanner.shared.performNativeSetValue(
+                            ref: el.ref,
+                            value: text,
+                            clearFirst: clearFirst,
+                            submit: submit,
+                            pid: el.pid
+                        )
+                    }
+                    return ok
                 }
                 if nativeSetOk {
                     restoreUserFocusIfNeeded(el.pid)
-                    KillSwitchMonitor.shared.emitHUDEvent(
-                        .highlightElement(rect: el.frame, label: el.label)
-                    )
-                    KillSwitchMonitor.shared.emitHUDEvent(
-                        .clickRipple(point: el.centerPoint, button: .left, clickCount: 1)
-                    )
-                    let preview = text.count > 28 ? String(text.prefix(28)) + "..." : text
-                    KillSwitchMonitor.shared.emitHUDEvent(
-                        .statusPill(title: "⌨️ [后台输入] \"\(preview)\"", subtitle: submit ? "输入后自动回车" : nil)
-                    )
+                    if BrowserBridgeController.shared.isBrowserApp(el.appName, pid: el.pid) {
+                        // AX value writes do not fire key events; pages that validate on keydown/keyup (or toggle
+                        // buttons that way) never see the text. A bare Shift tap is side-effect free but wakes them up.
+                        postKeyCode(56, flags: [], targetPid: el.pid)
+                    }
                     if submit {
                         Thread.sleep(forTimeInterval: 0.05)
-                        if !AXScanner.shared.pressSendButton(pid: el.pid) {
+                        if !pressSendButtonVisually(pid: el.pid, windowID: winCtx?.windowID ?? el.windowID, windowBounds: winCtx?.bounds, virtualCursor: true) {
                             if let wc = winCtx {
                                 SyntheticFocusEnforcer.shared.enforceBackgroundFocus(
                                     pid: wc.pid,
@@ -249,17 +322,22 @@ public final class KeyboardController: @unchecked Sendable {
         // Fast Path B: Position-based AXValue injection or Browser DOM injection for raw coordinates (e.g. type 2900 882)
         // or OCR elements in background browsers/apps, preventing keystrokes from leaking into the browser address bar!
         if isVirtual, let pid = targetPid, pid > 0 {
-            let effectivePt = clickedPoint ?? targetCtx?.bounds.center
+            // Never guess a position: with no target/coordinates the text goes to the focused field only.
+            let effectivePt = clickedPoint
             if let pt = effectivePt {
                 if !attemptedNativeAXForTarget && !text.hasPrefix("@") && !hasNewlines && !hasImageAttachment && !text.isEmpty &&
                     AXScanner.shared.performNativeSetValueAtPosition(pid: pid, point: pt, value: text, submit: submit) {
                     if submit {
                         Thread.sleep(forTimeInterval: 0.05)
-                        if !AXScanner.shared.pressSendButton(pid: pid) {
+                        if !pressSendButtonVisually(pid: pid, windowID: targetCtx?.windowID, windowBounds: targetCtx?.bounds, virtualCursor: true) {
                             postKeyCode(36, flags: [], targetPid: pid)
                         }
                     }
                     restoreUserFocusIfNeeded(pid)
+                    if BrowserBridgeController.shared.isBrowserApp(nil, pid: pid) {
+                        // See Fast Path A: wake key-event based page validators after the AX value write.
+                        postKeyCode(56, flags: [], targetPid: pid)
+                    }
                     let preview = text.count > 28 ? String(text.prefix(28)) + "..." : text
                     KillSwitchMonitor.shared.emitHUDEvent(
                         .statusPill(title: "⌨️ [后台输入] \"\(preview)\"", subtitle: submit ? "输入后自动回车" : nil)
@@ -315,10 +393,21 @@ public final class KeyboardController: @unchecked Sendable {
                let el = try? ElementSnapshotStore.shared.resolveTarget(tRef),
                el.source == .ax {
                 _ = AXScanner.shared.performNativePress(ref: el.ref)
-            } else if let pt = clickedPoint ?? targetCtx?.bounds.center {
+            } else if let pt = clickedPoint {
                 AXScanner.shared.focusElementAtPosition(pid: ctx.pid, point: pt)
             }
             Thread.sleep(forTimeInterval: 0.04)
+        }
+
+        // Check after synthetic focus setup, not before it. Unknown focus is not permission to type.
+        if !force, clickedPoint == nil, (target == nil || target!.isEmpty) {
+            let pid = targetPid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let role = pid.flatMap { AXScanner.shared.focusedElementRole(pid: $0) }
+            guard AXScanner.isEditableTextRole(role) else {
+                throw OCUError(code: .noFocusedField,
+                               message: "Could not confirm editable focus (\(role ?? "unknown")); no text was entered.",
+                               recoveryHint: "Pass a fresh field ref with --clear --require-focus for search. Do not force input into an unverified field.")
+            }
         }
 
         let preview = text.count > 28 ? String(text.prefix(28)) + "..." : (text.isEmpty && hasImageAttachment ? "[Image Attachment]" : text)
@@ -359,8 +448,9 @@ public final class KeyboardController: @unchecked Sendable {
         if submit {
             // Allow 80ms for ProseMirror/Slate/Lexical DOM state to update and remove `send-button-container--disable`
             Thread.sleep(forTimeInterval: 0.08)
-            if let pid = targetPid, AXScanner.shared.pressSendButton(pid: pid) {
-                // Sent via native AXPressAction on send-button-container
+            if let pid = targetPid,
+               pressSendButtonVisually(pid: pid, windowID: targetCtx?.windowID, windowBounds: targetCtx?.bounds, virtualCursor: isVirtual) {
+                // Sent via choreographed click + native AXPressAction on send-button-container
             } else {
                 postKeyCode(36, flags: [], targetPid: targetPid) // Return key
             }
@@ -390,6 +480,71 @@ public final class KeyboardController: @unchecked Sendable {
         )
     }
 
+    /// Scrolls a background app (typically a browser page) with keyboard events posted straight to `pid`.
+    /// Wheel events go to whichever window is under the cursor, so they miss covered windows; keys do not.
+    public func scrollWithKeys(dx: Double, dy: Double, to: String?, pid: Int32, pageHeight: Double) -> String {
+        func tap(_ code: CGKeyCode, times: Int) {
+            for _ in 0..<max(1, times) {
+                postKeyCode(code, flags: [], targetPid: pid)
+                Thread.sleep(forTimeInterval: 0.025)
+            }
+        }
+        if let dest = to?.lowercased() {
+            tap(dest == "top" ? 115 : 119, times: 1) // Home / End
+            return "key \(dest == "top" ? "Home" : "End")"
+        }
+        var parts: [String] = []
+        if abs(dy) > 0.5 {
+            let page = max(300.0, pageHeight * 0.875)
+            let down = dy < 0
+            if abs(dy) >= page * 0.5 {
+                let n = min(40, max(1, Int((abs(dy) / page).rounded())))
+                tap(down ? 121 : 116, times: n) // PageDown / PageUp
+                parts.append("\(n)x Page\(down ? "Down" : "Up")")
+            } else {
+                let n = min(30, max(1, Int((abs(dy) / 40.0).rounded())))
+                tap(down ? 125 : 126, times: n) // Down / Up arrow
+                parts.append("\(n)x \(down ? "Down" : "Up")")
+            }
+        }
+        if abs(dx) > 0.5 {
+            let right = dx < 0
+            let n = min(30, max(1, Int((abs(dx) / 40.0).rounded())))
+            tap(right ? 124 : 123, times: n)
+            parts.append("\(n)x \(right ? "Right" : "Left")")
+        }
+        return "keys " + parts.joined(separator: ", ")
+    }
+
+    private func pressSendButtonVisually(
+        pid: Int32,
+        windowID: UInt32?,
+        windowBounds: ScreenRect?,
+        virtualCursor: Bool
+    ) -> Bool {
+        guard let btn = AXScanner.shared.findEnabledSendButton(pid: pid) else {
+            return false
+        }
+        if let frame = btn.frame, frame.width > 4, frame.height > 4 {
+            let pressed = try? ActionVisualChoreographer.shared.performVisualClick(
+                at: frame.center,
+                targetRect: frame,
+                targetLabel: btn.label,
+                statusTitle: "📤 点击发送「\(btn.label)」",
+                button: .left,
+                clickCount: 1,
+                windowID: windowID,
+                pid: pid,
+                windowBounds: windowBounds,
+                virtualCursor: virtualCursor
+            ) {
+                AXScanner.shared.pressAXElement(btn.element, pid: pid)
+            }
+            return pressed ?? false
+        }
+        return AXScanner.shared.pressAXElement(btn.element, pid: pid)
+    }
+
     private func resolveTargetPid(forVirtualMode isVirtual: Bool) -> Int32? {
         guard isVirtual else { return nil }
         if let ctxPid = MouseController.shared.lastResolvedTargetContext?.pid, ctxPid > 0 {
@@ -407,12 +562,16 @@ public final class KeyboardController: @unchecked Sendable {
             .replacingOccurrences(of: "\r", with: "\n")
         let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
 
-        // When typing into a background application (targetPid != nil), inject Unicode key events directly to `pid`
-        // (matching Codex `SynthesizedEvent.type(string:)`) because background apps do not own the active macOS
-        // menu bar to route Cmd+V `performKeyEquivalent:`, and this avoids touching the user's clipboard!
-        // For multiline strings, send `Shift+Enter` (`keyCode 36`, `.maskShift`) between lines so chat inputs
+        // When typing into a background application (targetPid != nil), prefer AX Edit->Paste menu injection for longer
+        // strings, multiline payloads, or browsers (whose rich editors/contenteditable drop fast Unicode key chunks),
+        // falling back to direct per-PID Unicode key events when menu paste is unavailable.
+        // For multiline Unicode fallback, send `Shift+Enter` (`keyCode 36`, `.maskShift`) between lines so chat inputs
         // (Feishu, WeChat, Slack) insert soft line breaks instead of prematurely submitting.
         if let pid = targetPid {
+            if (normalized.count > 12 || lines.count > 1 || BrowserBridgeController.shared.isBrowserApp(nil, pid: pid)),
+               AXScanner.shared.performMenuItemPasteWithString(pid: pid, text: normalized) {
+                return
+            }
             for (lineIdx, line) in lines.enumerated() {
                 let utf16 = Array(line.utf16)
                 let chunkSize = 20

@@ -2,6 +2,21 @@
 
 All notable changes to **ComputerUseX (`cux`)** are documented in this file.
 
+## [Unreleased]
+
+### ✨ Added
+- **Chrome DevTools Protocol (CDP) browser transport** (`CDPBridge`, zero dependencies via `URLSessionWebSocketTask`): tabs, navigate, JS eval and trusted mouse clicks go through CDP when Chrome is reachable on `CUX_CDP_PORT` (default `9222`), falling back to AppleScript otherwise. `cux browser debug` launches Chrome with `--remote-debugging-port` and a dedicated profile; `cux browser status` reports the active transport.
+- **DOM-first browser snapshots**: `cux snapshot --app "Google Chrome"` now reads the page DOM (no screenshot, no OCR) and returns `@eN|dom|role|x,y|label` elements backed by stable `data-cux-ref` ids. Clicking a DOM element uses the page directly (CDP mouse event or JS click) and reports `ERR_ELEMENT_STALE` if the page changed. Use `--no-dom` / `dom:false` (or `--som`) for the AX + OCR path.
+
+### 🛡️ Workflow hardening (from a real "delete a GitHub repo" run)
+- Skipped cross-Space coordinate clicks now report `ERR_ACTION_NOT_DISPATCHED`. For native searches, `type --clear --require-focus` checks the specific AX field's focus and reads back the value without sending Return. Targetless input now requires a recognized editable focus unless explicitly forced.
+- `snapshot` prints `# needs_human:` on re-auth / passkey / captcha pages, `# url:` for browsers and `# warn:` when the snapshot window is not the front window's active tab.
+- `type` with no target now fails with `ERR_NO_FOCUSED_FIELD` when AX says focus is not an editable field (`--force` overrides) and never guesses a position; typing into browser fields nudges key-event validators; DOM elements are typed via CDP key events or a React-safe native setter.
+- `scroll` in browsers uses CDP wheel / DOM / keys posted to the process (wheel events missed covered windows); new `scroll --to top|bottom`.
+- Clicking elements labelled Delete / Transfer / 删除 … requires `--confirm` (`confirm=true` in MCP; disable with `CUX_CONFIRM_DESTRUCTIVE=0`).
+- `browser navigate` opens a new tab by default (`--same-tab` to replace) and reports the tab it landed on; `browser tabs` caps output and supports `--tab <filter>`; `click X Y` accepts positional coordinates.
+- Status pill is now translucent frosted glass.
+
 ## [1.1.0] - 2026-10-28
 
 ### ✨ Added

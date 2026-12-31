@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import SwiftUI
 import CoreGraphics
+import QuartzCore
 import OCUCore
 
 public final class MiniPreviewPanel: NSPanel {
@@ -45,6 +46,7 @@ public final class MiniPreviewViewModel: ObservableObject, @unchecked Sendable {
     // Scaled highlight rect in normalized window coordinates [0, 1]
     @Published public var highlightNormRect: CGRect? = nil
     @Published public var highlightLabel: String? = nil
+    @Published public var highlightLocked: Bool = false
     @Published public var ripples: [MiniPreviewRipple] = []
 
     public var lastScreenPoint: ScreenPoint = ScreenPoint(x: 400, y: 300)
@@ -62,15 +64,25 @@ public final class MiniPreviewWindowController: @unchecked Sendable {
     public let viewModel = MiniPreviewViewModel()
     private var panel: MiniPreviewPanel?
     private var captureTimer: Timer?
+    private var glideTimer: Timer?
     private var autoHideWorkItem: DispatchWorkItem?
     private var thinkingStatusWorkItem: DispatchWorkItem?
     private let captureQueue = DispatchQueue(label: "org.computerusex.pip.capture", qos: .userInteractive)
     private var isCapturingFrame = false
+    private var didRegisterWorkspaceObserver = false
 
     private let maxPanelEdge: Double = 300.0
     private let minPanelEdge: Double = 150.0
 
     private init() {}
+
+    private func runOnMain(_ block: @escaping () -> Void) {
+        if Thread.isMainThread {
+            block()
+        } else {
+            DispatchQueue.main.async(execute: block)
+        }
+    }
 
     /// Computes exact 1:1 aspect-ratio matched dimensions for the floating single-window preview.
     private func computePanelSize(for bounds: ScreenRect) -> NSSize {
@@ -106,53 +118,92 @@ public final class MiniPreviewWindowController: @unchecked Sendable {
         )
     }
 
-    public func ensureWindowCreated() {
-        DispatchQueue.main.async {
-            if self.panel != nil { return }
-            let screenFrame = NSScreen.screens.first?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-            let initialSize = self.computePanelSize(for: self.viewModel.windowBounds)
-            self.viewModel.panelWidth = initialSize.width
-            self.viewModel.panelHeight = initialSize.height
-            let originX = screenFrame.maxX - initialSize.width - 18.0
-            let originY = screenFrame.minY + 18.0
-            let rect = NSRect(x: originX, y: originY, width: initialSize.width, height: initialSize.height)
+    private func ensureWindowCreatedOnMain() {
+        if self.panel != nil { return }
+        let screenFrame = NSScreen.screens.first?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let initialSize = self.computePanelSize(for: self.viewModel.windowBounds)
+        self.viewModel.panelWidth = initialSize.width
+        self.viewModel.panelHeight = initialSize.height
+        let originX = screenFrame.maxX - initialSize.width - 18.0
+        let originY = screenFrame.minY + 18.0
+        let rect = NSRect(x: originX, y: originY, width: initialSize.width, height: initialSize.height)
 
-            let win = MiniPreviewPanel(
-                contentRect: rect,
-                styleMask: [.borderless, .nonactivatingPanel],
-                backing: .buffered,
-                defer: false
+        let win = MiniPreviewPanel(
+            contentRect: rect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        win.isOpaque = false
+        win.backgroundColor = .clear
+        win.hasShadow = false
+        win.ignoresMouseEvents = false
+        win.isMovableByWindowBackground = true
+        win.level = .floating
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        let hosting = NSHostingView(
+            rootView: MiniPreviewRootView(
+                viewModel: self.viewModel,
+                onSummonWindow: { [weak self] in
+                    self?.summonTargetWindow()
+                },
+                onClosePreview: { [weak self] in
+                    self?.hidePreview()
+                }
             )
-            win.isOpaque = false
-            win.backgroundColor = .clear
-            win.hasShadow = false
-            win.ignoresMouseEvents = false
-            win.isMovableByWindowBackground = true
-            win.level = .floating
-            win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-            let hosting = NSHostingView(
-                rootView: MiniPreviewRootView(
-                    viewModel: self.viewModel,
-                    onSummonWindow: { [weak self] in
-                        self?.summonTargetWindow()
-                    },
-                    onClosePreview: { [weak self] in
-                        self?.hidePreview()
+        )
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        hosting.layer?.cornerRadius = 14
+        hosting.layer?.masksToBounds = true
+        win.contentView = hosting
+        self.panel = win
+
+        let timer = Timer(timeInterval: 0.24, repeats: true) { [weak self] _ in
+            self?.refreshThumbnailIfNeeded()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.captureTimer = timer
+
+        if !self.didRegisterWorkspaceObserver {
+            self.didRegisterWorkspaceObserver = true
+            let nc = NSWorkspace.shared.notificationCenter
+            let checkForegroundHandler: @Sendable (Notification) -> Void = { [weak self] _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    guard let self = self,
+                          self.viewModel.isVisible,
+                          self.viewModel.targetPid > 0 || self.viewModel.targetWindowID > 0 else {
+                        return
                     }
-                )
-            )
-            hosting.wantsLayer = true
-            hosting.layer?.backgroundColor = NSColor.clear.cgColor
-            hosting.layer?.cornerRadius = 14
-            hosting.layer?.masksToBounds = true
-            win.contentView = hosting
-            self.panel = win
-
-            let timer = Timer(timeInterval: 0.24, repeats: true) { [weak self] _ in
-                self?.refreshThumbnailIfNeeded()
+                    let isFront = SyntheticFocusEnforcer.shared.isTargetPointVisibleOnDesktop(
+                        point: self.viewModel.lastScreenPoint,
+                        windowID: self.viewModel.targetWindowID,
+                        pid: self.viewModel.targetPid
+                    )
+                    self.viewModel.isBackgroundMode = !isFront
+                    if isFront {
+                        self.hidePreview()
+                    }
+                }
             }
-            RunLoop.main.add(timer, forMode: .common)
-            self.captureTimer = timer
+            nc.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: .main,
+                using: checkForegroundHandler
+            )
+            nc.addObserver(
+                forName: NSWorkspace.activeSpaceDidChangeNotification,
+                object: nil,
+                queue: .main,
+                using: checkForegroundHandler
+            )
+        }
+    }
+
+    public func ensureWindowCreated() {
+        runOnMain {
+            self.ensureWindowCreatedOnMain()
         }
     }
 
@@ -166,8 +217,8 @@ public final class MiniPreviewWindowController: @unchecked Sendable {
         guard viewModel.isEnabled, windowID > 0 else { return }
         let lowerApp = appName.lowercased()
         if lowerApp.contains("computerusex") || lowerApp.contains("opencomputeruse") { return }
-        DispatchQueue.main.async {
-            self.ensureWindowCreated()
+        runOnMain {
+            self.ensureWindowCreatedOnMain()
             if self.viewModel.targetWindowID != windowID {
                 self.viewModel.previewImage = nil
                 self.viewModel.wireframeElements = []
@@ -187,15 +238,90 @@ public final class MiniPreviewWindowController: @unchecked Sendable {
             }
             let isFront = SyntheticFocusEnforcer.shared.isWindowFrontmostOnScreen(windowID: windowID, pid: pid)
             self.viewModel.isBackgroundMode = !isFront
-            // When the target window is already at the top layer of its desktop/screen (`isFront == true`),
-            // suppress the redundant floating PiP thumbnail window and let the full-screen/window Takeover HUD
-            // and Virtual Cursor show directly on that window so the user knows not to touch it!
             if isFront {
                 self.hidePreview()
             } else {
                 self.showPreviewWindow()
                 self.triggerImmediateCapture()
             }
+        }
+    }
+
+    public func glideCursor(
+        from start: ScreenPoint,
+        to end: ScreenPoint,
+        control1: ScreenPoint,
+        control2: ScreenPoint,
+        duration: TimeInterval,
+        targetRect: ScreenRect?,
+        targetLabel: String?,
+        windowID: UInt32?,
+        pid: Int32?
+    ) {
+        guard viewModel.isEnabled else { return }
+        runOnMain {
+            self.ensureWindowCreatedOnMain()
+            self.glideTimer?.invalidate()
+            self.glideTimer = nil
+            self.viewModel.lastScreenPoint = end
+            if let wid = windowID, wid > 0 {
+                self.viewModel.targetWindowID = wid
+            }
+            if let p = pid, p > 0 {
+                self.viewModel.targetPid = p
+            }
+            if let rect = targetRect {
+                self.showHighlightOnMain(rect: rect, label: targetLabel, locked: false)
+            }
+            self.showPreviewWindow()
+            self.triggerImmediateCapture()
+
+            let bounds = self.viewModel.windowBounds
+            guard bounds.width > 10, bounds.height > 10 else { return }
+
+            func applyPoint(_ pt: ScreenPoint, tilt: Double) {
+                let nx = max(0.0, min(1.0, (pt.x - bounds.x) / bounds.width))
+                let ny = max(0.0, min(1.0, (pt.y - bounds.y) / bounds.height))
+                self.viewModel.cursorNormX = nx
+                self.viewModel.cursorNormY = ny
+                self.viewModel.cursorTiltDegrees = tilt
+                self.viewModel.cursorPressed = false
+                self.viewModel.showCursor = true
+            }
+
+            applyPoint(start, tilt: 0.0)
+            if duration <= 0.015 {
+                applyPoint(end, tilt: 0.0)
+                return
+            }
+
+            let startTime = CACurrentMediaTime()
+            let totalDist = max(200.0, start.distance(to: end))
+            let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] t in
+                guard let self = self else {
+                    t.invalidate()
+                    return
+                }
+                let elapsed = CACurrentMediaTime() - startTime
+                let progress = min(1.0, max(0.0, elapsed / duration))
+                let sample = CubicBezierTrajectory.evaluate(
+                    from: start,
+                    to: end,
+                    control1: control1,
+                    control2: control2,
+                    progress: progress
+                )
+                let normalizedVx = sample.velocityX / totalDist
+                let tilt = progress >= 0.96 ? 0.0 : max(-16.0, min(16.0, normalizedVx * 9.0))
+                applyPoint(sample.point, tilt: tilt)
+                if progress >= 1.0 {
+                    t.invalidate()
+                    self.glideTimer = nil
+                    self.viewModel.cursorTiltDegrees = 0.0
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            self.glideTimer = timer
         }
     }
 
@@ -207,8 +333,8 @@ public final class MiniPreviewWindowController: @unchecked Sendable {
         label: String?
     ) {
         guard viewModel.isEnabled else { return }
-        DispatchQueue.main.async {
-            self.ensureWindowCreated()
+        runOnMain {
+            self.ensureWindowCreatedOnMain()
             self.viewModel.lastScreenPoint = screenPoint
             if let wid = windowID, wid > 0 {
                 self.viewModel.targetWindowID = wid
@@ -231,7 +357,8 @@ public final class MiniPreviewWindowController: @unchecked Sendable {
                     }
                 }
             }
-            let isFront = SyntheticFocusEnforcer.shared.isWindowFrontmostOnScreen(
+            let isFront = SyntheticFocusEnforcer.shared.isTargetPointVisibleOnDesktop(
+                point: screenPoint,
                 windowID: self.viewModel.targetWindowID,
                 pid: self.viewModel.targetPid
             )
@@ -247,7 +374,7 @@ public final class MiniPreviewWindowController: @unchecked Sendable {
 
     public func updateCursorPressed(_ pressed: Bool, screenPoint: ScreenPoint) {
         guard viewModel.isEnabled else { return }
-        DispatchQueue.main.async {
+        runOnMain {
             let bounds = self.viewModel.windowBounds
             if bounds.width > 10 && bounds.height > 10 {
                 let nx = max(0.0, min(1.0, (screenPoint.x - bounds.x) / bounds.width))
@@ -264,14 +391,36 @@ public final class MiniPreviewWindowController: @unchecked Sendable {
         }
     }
 
-    public func showHighlight(rect: ScreenRect, label: String?) {
-        self.viewModel.highlightNormRect = nil
-        self.viewModel.highlightLabel = nil
+    private func showHighlightOnMain(rect: ScreenRect, label: String?, locked: Bool) {
+        let b = self.viewModel.windowBounds
+        guard b.width > 10, b.height > 10 else { return }
+        let nx = max(0.0, min(1.0, (rect.x - b.x) / b.width))
+        let ny = max(0.0, min(1.0, (rect.y - b.y) / b.height))
+        let nw = max(0.02, min(1.0 - nx, rect.width / b.width))
+        let nh = max(0.02, min(1.0 - ny, rect.height / b.height))
+        self.viewModel.highlightNormRect = CGRect(x: nx, y: ny, width: nw, height: nh)
+        self.viewModel.highlightLabel = label
+        self.viewModel.highlightLocked = locked
+    }
+
+    public func showHighlight(rect: ScreenRect, label: String?, locked: Bool = false) {
+        guard viewModel.isEnabled else { return }
+        runOnMain {
+            self.showHighlightOnMain(rect: rect, label: label, locked: locked)
+        }
+    }
+
+    public func clearHighlight() {
+        runOnMain {
+            self.viewModel.highlightNormRect = nil
+            self.viewModel.highlightLabel = nil
+            self.viewModel.highlightLocked = false
+        }
     }
 
     public func addClickRipple(at point: ScreenPoint) {
         guard viewModel.isEnabled else { return }
-        DispatchQueue.main.async {
+        runOnMain {
             let b = self.viewModel.windowBounds
             guard b.width > 10, b.height > 10 else { return }
             let nx = max(0.0, min(1.0, (point.x - b.x) / b.width))
@@ -286,10 +435,22 @@ public final class MiniPreviewWindowController: @unchecked Sendable {
     }
 
     public func updateStatus(_ text: String) {
-        DispatchQueue.main.async {
+        runOnMain {
             self.viewModel.statusText = GeminiPalette.cleanStatusText(text)
-            if self.viewModel.targetWindowID > 0 {
-                self.scheduleAutoHide()
+            if self.viewModel.targetWindowID > 0 || self.viewModel.targetPid > 0 {
+                let isFront = SyntheticFocusEnforcer.shared.isTargetPointVisibleOnDesktop(
+                    point: self.viewModel.lastScreenPoint,
+                    windowID: self.viewModel.targetWindowID,
+                    pid: self.viewModel.targetPid
+                )
+                self.viewModel.isBackgroundMode = !isFront
+                if isFront {
+                    self.hidePreview()
+                    return
+                }
+                if self.viewModel.isVisible {
+                    self.scheduleAutoHide()
+                }
             }
         }
     }
@@ -334,7 +495,9 @@ public final class MiniPreviewWindowController: @unchecked Sendable {
     }
 
     public func hidePreview() {
-        DispatchQueue.main.async {
+        runOnMain {
+            self.glideTimer?.invalidate()
+            self.glideTimer = nil
             self.autoHideWorkItem?.cancel()
             self.thinkingStatusWorkItem?.cancel()
             self.viewModel.isVisible = false
@@ -367,7 +530,7 @@ public final class MiniPreviewWindowController: @unchecked Sendable {
 
     private func showPreviewWindow() {
         guard viewModel.isEnabled, viewModel.targetWindowID > 0 else { return }
-        ensureWindowCreated()
+        ensureWindowCreatedOnMain()
         if let panel = self.panel {
             if !panel.isVisible {
                 panel.orderFrontRegardless()
@@ -390,7 +553,7 @@ public final class MiniPreviewWindowController: @unchecked Sendable {
         thinkingStatusWorkItem = thinkingItem
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: thinkingItem)
 
-        // Only auto-hide if no further Agent activity occurs for 45 seconds (matching session timeout)
+        // Auto-hide promptly if no further background Agent activity occurs for 10 seconds
         let item = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             withAnimation(.easeInOut(duration: 0.3)) {
@@ -403,7 +566,7 @@ public final class MiniPreviewWindowController: @unchecked Sendable {
             }
         }
         autoHideWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 45.0, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10.0, execute: item)
     }
 
     private func triggerImmediateCapture() {
@@ -459,9 +622,10 @@ public final class MiniPreviewWindowController: @unchecked Sendable {
                     if !isFront {
                         // Target window went to background -> hide desktop cursor and keep cursor in Mini PiP!
                         VirtualCursorWindowController.shared.hideCursor()
-                    } else {
-                        self.hidePreview()
                     }
+                }
+                if isFront {
+                    self.hidePreview()
                 }
             }
         }
@@ -522,6 +686,22 @@ struct MiniPreviewRootView: View {
                         .frame(height: 44)
                     }
                     .allowsHitTesting(false)
+
+                    // 2B. Scaled Target Element Highlight Box inside Mini PiP
+                    if let normRect = viewModel.highlightNormRect {
+                        let hw = max(10.0, normRect.width * w)
+                        let hh = max(8.0, normRect.height * h)
+                        let hx = normRect.minX * w + hw / 2.0
+                        let hy = normRect.minY * h + hh / 2.0
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(GeminiPalette.blue.opacity(viewModel.highlightLocked ? 0.22 : 0.12))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .strokeBorder(GeminiPalette.auroraGradient, lineWidth: viewModel.highlightLocked ? 1.8 : 1.1)
+                            )
+                            .frame(width: hw, height: hh)
+                            .position(x: hx, y: hy)
+                    }
 
                     // 3. Scaled Click Ripples inside Single Window
                     ForEach(viewModel.ripples) { ripple in

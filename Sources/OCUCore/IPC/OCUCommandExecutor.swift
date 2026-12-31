@@ -22,15 +22,70 @@ public final class OCUCommandExecutor: @unchecked Sendable {
     }
 
     private func executeCore(_ request: IPCRequest, isDaemonContext: Bool = false) -> IPCResponse {
+        let cmdStart = Date()
         let initialPid = ElementSnapshotStore.shared.currentSnapshot()?.activePid
         let initialWid = request.windowID ?? ElementSnapshotStore.shared.currentSnapshot()?.windowID
+        let preContext = UILearningTelemetry.shared.capturePreContext(
+            for: request,
+            currentSnapshot: ElementSnapshotStore.shared.currentSnapshot()
+        )
         SpaceFocusMonitor.shared.beginCommand(
             request.command,
             targetPid: initialPid,
             targetWindowID: initialWid
         )
+        var capturedDiff: PostActionDiffResult? = nil
+        var capturedMetrics: PerceptionMetrics? = nil
+        var capturedFrameMetrics: FrameVerificationMetrics? = nil
+
+        func recordSuccessTelemetry(response: IPCResponse) {
+            let elapsedMs = Int(Date().timeIntervalSince(cmdStart) * 1000)
+            let flags = SpaceFocusMonitor.shared.currentCommandFlags()
+            UILearningTelemetry.shared.recordCommand(
+                request: request,
+                preContext: preContext,
+                snapshotResult: response.snapshot,
+                perceptionMetrics: capturedMetrics,
+                frameVerificationMetrics: capturedFrameMetrics,
+                outcome: response.outcome,
+                postActionDiff: capturedDiff,
+                error: nil,
+                elapsedMs: elapsedMs,
+                spaceSwitched: flags.spaceSwitched,
+                focusStolen: flags.focusStolen
+            )
+        }
+
+        func recordErrorTelemetry(_ err: OCUError) {
+            let elapsedMs = Int(Date().timeIntervalSince(cmdStart) * 1000)
+            let flags = SpaceFocusMonitor.shared.currentCommandFlags()
+            UILearningTelemetry.shared.recordCommand(
+                request: request,
+                preContext: preContext,
+                snapshotResult: nil,
+                perceptionMetrics: nil,
+                outcome: nil,
+                postActionDiff: nil,
+                error: err,
+                elapsedMs: elapsedMs,
+                spaceSwitched: flags.spaceSwitched,
+                focusStolen: flags.focusStolen
+            )
+            if UILearningTelemetry.shared.shouldTrack(command: request.command) {
+                AuditAndSecurityGuard.shared.recordAudit(AuditRecord(
+                    command: request.command,
+                    app: preContext.appName,
+                    target: request.target ?? request.keys,
+                    success: false,
+                    details: "\(err.code.rawValue): \(err.message)",
+                    elapsedMs: elapsedMs
+                ))
+            }
+        }
+
         do {
-            switch request.command {
+            let response: IPCResponse = try {
+                switch request.command {
             case "status":
                 var status = PermissionManager.shared.currentStatus(
                     daemonConnected: isDaemonContext || UnixSocketIPC.isDaemonReachable(),
@@ -43,6 +98,19 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                 )
                 return IPCResponse(id: request.id, ok: true, status: status)
 
+                    case "stream_start":
+                StreamingSessionManager.shared.start(interval: request.timeout ?? 0.1,
+                                                      windowID: request.windowID,
+                                                      windowOnly: request.windowOnly ?? true)
+                return IPCResponse(id: request.id, ok: true, streaming: StreamingSessionManager.shared.status())
+
+            case "stream_stop":
+                StreamingSessionManager.shared.stop()
+                return IPCResponse(id: request.id, ok: true, streaming: StreamingSessionManager.shared.status())
+
+            case "stream_status":
+                return IPCResponse(id: request.id, ok: true, streaming: StreamingSessionManager.shared.status())
+
             case "reset_safety":
                 KillSwitchMonitor.shared.reset()
                 let status = PermissionManager.shared.currentStatus(
@@ -52,25 +120,90 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                 return IPCResponse(id: request.id, ok: true, status: status)
 
             case "apps":
+                if let folderPath = request.outputPath, !folderPath.isEmpty {
+                    let outcome = try AppWorkspaceController.shared.openFolderInBackground(
+                        folderPath: folderPath,
+                        forceForeground: request.focus ?? false
+                    )
+                    AuditAndSecurityGuard.shared.recordAudit(AuditRecord(
+                        command: "apps",
+                        app: "Finder",
+                        target: folderPath,
+                        point: outcome.point,
+                        success: true,
+                        details: outcome.details,
+                        elapsedMs: outcome.elapsedMs
+                    ))
+                    return IPCResponse(id: request.id, ok: true, outcome: outcome)
+                }
                 if let appTarget = request.app, !appTarget.isEmpty {
                     if let x = request.x, let y = request.y, let w = request.width, let h = request.height {
                         let outcome = try AppWorkspaceController.shared.setFocusedWindowFrame(
                             appName: appTarget,
                             rect: ScreenRect(x: x, y: y, width: w, height: h)
                         )
+                        AuditAndSecurityGuard.shared.recordAudit(AuditRecord(
+                            command: "apps",
+                            app: appTarget,
+                            target: "resize",
+                            point: outcome.point,
+                            success: true,
+                            details: outcome.details,
+                            elapsedMs: outcome.elapsedMs
+                        ))
                         return IPCResponse(id: request.id, ok: true, outcome: outcome)
                     }
                     let outcome = try AppWorkspaceController.shared.focusOrLaunchApp(
                         identifierOrName: appTarget,
-                        launchIfNeeded: request.launch ?? true
+                        launchIfNeeded: request.launch ?? true,
+                        forceForeground: request.focus ?? false
                     )
+                    AuditAndSecurityGuard.shared.recordAudit(AuditRecord(
+                        command: "apps",
+                        app: appTarget,
+                        target: outcome.action,
+                        point: outcome.point,
+                        success: true,
+                        details: outcome.details,
+                        elapsedMs: outcome.elapsedMs
+                    ))
                     return IPCResponse(id: request.id, ok: true, outcome: outcome)
                 }
                 let apps = AppWorkspaceController.shared.listRunningApps()
                 return IPCResponse(id: request.id, ok: true, apps: apps)
 
             case "snapshot":
-                let snap = try ElementSnapshotStore.shared.captureSnapshot(
+                // DOM-first: for browsers, prefer DOM when `dom=true` or CDP is available;
+                // otherwise fall through to AX+OCR so native sheets and rich editors are represented accurately.
+                let wantsDOM = (request.dom == true) || (request.dom == nil && CDPBridge.shared.isAvailable)
+                if wantsDOM, request.som != true,
+                   let browserName = request.app, BrowserBridgeController.shared.isBrowserApp(browserName) {
+                    try AuditAndSecurityGuard.shared.verifyAppAllowed(appName: browserName)
+                    if let domSnap = BrowserBridgeController.shared.captureDOMSnapshot(appName: browserName, tabFilter: request.windowTitle) {
+                        capturedMetrics = PerceptionMetrics(
+                            snapshotId: domSnap.snapshotId,
+                            axScanMs: 0,
+                            captureMs: 0,
+                            ocrMs: 0,
+                            somMs: 0,
+                            totalMs: Int(Date().timeIntervalSince(cmdStart) * 1000),
+                            axCount: 0,
+                            ocrCount: 0,
+                            domCount: domSnap.domCount,
+                            imageDeduplicated: false
+                        )
+                        AuditAndSecurityGuard.shared.recordAudit(AuditRecord(
+                            command: "snapshot",
+                            app: domSnap.activeApp,
+                            windowID: domSnap.windowID,
+                            success: true,
+                            details: "dom elements=\(domSnap.elements.count)",
+                            elapsedMs: 0
+                        ))
+                        return IPCResponse(id: request.id, ok: true, snapshot: domSnap)
+                    }
+                }
+                var snap = try ElementSnapshotStore.shared.captureSnapshot(
                     appName: request.app,
                     preferredWindowID: request.windowID,
                     windowTitleFilter: request.windowTitle,
@@ -82,6 +215,18 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                     outputPath: request.outputPath,
                     includeBase64: request.som ?? false
                 )
+                capturedMetrics = ElementSnapshotStore.shared.latestPerceptionMetrics()
+                // Browsers: tie the snapshot to the front window's active tab so multi-window mismatches are visible.
+                if BrowserBridgeController.shared.isBrowserApp(snap.activeApp, pid: snap.activePid),
+                   let tab = BrowserBridgeController.shared.activeTabInfo(browser: snap.activeApp) {
+                    snap.pageURL = tab.url
+                    let winTitle = (snap.windowTitle ?? "").lowercased()
+                    let tabTitle = tab.title.lowercased()
+                    if !tabTitle.isEmpty, !winTitle.contains(String(tabTitle.prefix(24))) {
+                        snap.notice = "snapshot window \"\(snap.windowTitle ?? "-")\" is not the front window's active tab \"\(tab.title)\"; scope with --window-title or --window-id"
+                    }
+                    ElementSnapshotStore.shared.saveSnapshot(snap)
+                }
                 AuditAndSecurityGuard.shared.recordAudit(AuditRecord(
                     command: "snapshot",
                     app: snap.activeApp,
@@ -122,10 +267,22 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                     button: request.button ?? .left,
                     clickCount: request.clickCount ?? 1,
                     axNative: request.axNative ?? false,
-                    virtualCursor: request.virtualCursor
+                    virtualCursor: request.virtualCursor,
+                    confirm: request.confirm ?? false
                 )
-                if let diff = ElementSnapshotStore.shared.computePostActionDiff() {
-                    outcome.details = [outcome.details, diff].compactMap { $0 }.joined(separator: " | ")
+                if let frameResult = ElementSnapshotStore.shared.computePostActionDiffFrameFirst() {
+                    capturedFrameMetrics = frameResult.metrics
+                    capturedDiff = frameResult.diff
+                } else if let diffDetail = ElementSnapshotStore.shared.computePostActionDiffWithDetail() {
+                    capturedDiff = diffDetail
+                }
+                if let diffDetail = capturedDiff {
+                    if let diff = diffDetail.summary {
+                        outcome.details = [outcome.details, diff].compactMap { $0 }.joined(separator: " | ")
+                    }
+                    if !diffDetail.uiChanged {
+                        outcome.details = [outcome.details, "zero-delta: no UI change observed"].compactMap { $0 }.joined(separator: " | ")
+                    }
                 }
                 AuditAndSecurityGuard.shared.recordAudit(AuditRecord(
                     command: "click",
@@ -145,17 +302,18 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                 let offsetY = request.dy ?? 0
                 var targetPid: Int32? = nil
                 var badgeLabel: String? = nil
+                var targetRect: ScreenRect? = nil
                 if let targetRef = request.target, !targetRef.isEmpty {
                     let el = try ElementSnapshotStore.shared.resolveTarget(targetRef)
                     destination = ScreenPoint(x: el.centerPoint.x + offsetX, y: el.centerPoint.y + offsetY)
                     targetPid = el.pid
-                    badgeLabel = el.ref
+                    badgeLabel = el.label.isEmpty ? el.ref : el.label
+                    targetRect = el.frame
                     if abs(offsetX) > 0.1 || abs(offsetY) > 0.1 {
                         desc = "\(el.ref) [\(el.label)] + offset(\(Int(offsetX)),\(Int(offsetY)))"
                     } else {
                         desc = "\(el.ref) [\(el.label)]"
                     }
-                    KillSwitchMonitor.shared.emitHUDEvent(.highlightElement(rect: el.frame, label: el.ref))
                 } else if let px = request.x, let py = request.y {
                     destination = ScreenPoint(x: px + offsetX, y: py + offsetY)
                     desc = "(\(Int(destination.x)), \(Int(destination.y)))"
@@ -171,8 +329,14 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                     to: destination,
                     virtualCursor: request.virtualCursor,
                     pid: targetPid,
-                    label: badgeLabel
+                    label: badgeLabel,
+                    targetRect: targetRect
                 )
+                if targetRect != nil {
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.35) {
+                        KillSwitchMonitor.shared.emitHUDEvent(.targetHighlight(rect: nil, label: nil, locked: false, windowID: nil, pid: targetPid))
+                    }
+                }
                 let outcome = ActionOutcome(
                     action: "move",
                     targetDescription: desc,
@@ -181,7 +345,7 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                 )
                 return IPCResponse(id: request.id, ok: true, outcome: outcome)
 
-            case "type":
+            case "type", "type_verified":
                 let text = request.text ?? ""
                 let imagePath = request.outputPath
                 guard !text.isEmpty || (imagePath != nil && !imagePath!.isEmpty) else {
@@ -201,10 +365,20 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                     clearFirst: request.clearFirst ?? false,
                     submit: request.submit ?? false,
                     imagePath: imagePath,
-                    virtualCursor: request.virtualCursor
+                    virtualCursor: request.virtualCursor,
+                    force: request.force ?? false,
+                    requireFocus: request.command == "type_verified"
                 )
-                if let diff = ElementSnapshotStore.shared.computePostActionDiff() {
-                    outcome.details = [outcome.details, diff].compactMap { $0 }.joined(separator: " | ")
+                if let frameResult = ElementSnapshotStore.shared.computePostActionDiffFrameFirst() {
+                    capturedFrameMetrics = frameResult.metrics
+                    capturedDiff = frameResult.diff
+                } else if let diffDetail = ElementSnapshotStore.shared.computePostActionDiffWithDetail() {
+                    capturedDiff = diffDetail
+                }
+                if let diffDetail = capturedDiff {
+                    if let diff = diffDetail.summary {
+                        outcome.details = [outcome.details, diff].compactMap { $0 }.joined(separator: " | ")
+                    }
                 }
                 AuditAndSecurityGuard.shared.recordAudit(AuditRecord(
                     command: "type",
@@ -224,6 +398,8 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                         recoveryHint: "Provide steps to execute sequentially."
                     )
                 }
+                ActionVisualChoreographer.shared.beginBatch()
+                defer { ActionVisualChoreographer.shared.endBatch() }
                 let batchStart = Date()
                 var outcomes: [ActionOutcome] = []
                 var lastSnapshot: SnapshotResult? = nil
@@ -286,8 +462,16 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                     )
                 }
                 var outcome = try KeyboardController.shared.pressShortcut(keys, virtualCursor: request.virtualCursor)
-                if let diff = ElementSnapshotStore.shared.computePostActionDiff() {
-                    outcome.details = [outcome.details, diff].compactMap { $0 }.joined(separator: " | ")
+                if let frameResult = ElementSnapshotStore.shared.computePostActionDiffFrameFirst() {
+                    capturedFrameMetrics = frameResult.metrics
+                    capturedDiff = frameResult.diff
+                } else if let diffDetail = ElementSnapshotStore.shared.computePostActionDiffWithDetail() {
+                    capturedDiff = diffDetail
+                }
+                if let diffDetail = capturedDiff {
+                    if let diff = diffDetail.summary {
+                        outcome.details = [outcome.details, diff].compactMap { $0 }.joined(separator: " | ")
+                    }
                 }
                 AuditAndSecurityGuard.shared.recordAudit(AuditRecord(
                     command: "press",
@@ -304,10 +488,19 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                     dy: request.dy ?? -240,
                     target: request.target,
                     x: request.x,
-                    y: request.y
+                    y: request.y,
+                    to: request.text
                 )
-                if let diff = ElementSnapshotStore.shared.computePostActionDiff() {
-                    outcome.details = [outcome.details, diff].compactMap { $0 }.joined(separator: " | ")
+                if let frameResult = ElementSnapshotStore.shared.computePostActionDiffFrameFirst() {
+                    capturedFrameMetrics = frameResult.metrics
+                    capturedDiff = frameResult.diff
+                } else if let diffDetail = ElementSnapshotStore.shared.computePostActionDiffWithDetail() {
+                    capturedDiff = diffDetail
+                }
+                if let diffDetail = capturedDiff {
+                    if let diff = diffDetail.summary {
+                        outcome.details = [outcome.details, diff].compactMap { $0 }.joined(separator: " | ")
+                    }
                 }
                 AuditAndSecurityGuard.shared.recordAudit(AuditRecord(
                     command: "scroll",
@@ -393,7 +586,32 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                 }
                 let el = try ElementSnapshotStore.shared.resolveTarget(targetRef)
                 let actionName = request.text ?? "AXShowMenu"
-                let ok = AXScanner.shared.performSecondaryAction(ref: el.ref, actionName: actionName)
+                let winCtx = SyntheticFocusEnforcer.shared.resolveTargetWindow(
+                    at: el.centerPoint,
+                    preferredPid: el.pid,
+                    preferredAppName: el.appName
+                )
+                if let wc = winCtx {
+                    MouseController.shared.saveTargetContext(pid: wc.pid, windowID: wc.windowID, bounds: wc.bounds, appName: wc.appName)
+                    KillSwitchMonitor.shared.emitHUDEvent(
+                        .pipTargetWindow(pid: wc.pid, windowID: wc.windowID, appName: wc.appName, windowTitle: nil, windowBounds: wc.bounds)
+                    )
+                }
+                let isVirtual = request.virtualCursor ?? MouseController.shared.useVirtualCursorByDefault
+                let ok = try ActionVisualChoreographer.shared.performVisualClick(
+                    at: el.centerPoint,
+                    targetRect: el.frame,
+                    targetLabel: el.label,
+                    statusTitle: "🎯 \(actionName) · \(el.label)",
+                    button: actionName == "AXShowMenu" ? .right : .left,
+                    clickCount: 1,
+                    windowID: winCtx?.windowID ?? el.windowID,
+                    pid: el.pid,
+                    windowBounds: winCtx?.bounds,
+                    virtualCursor: isVirtual
+                ) {
+                    AXScanner.shared.performSecondaryAction(ref: el.ref, actionName: actionName)
+                }
                 guard ok else {
                     throw OCUError(
                         code: .actionFailed,
@@ -473,10 +691,18 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                 let subAction = (request.role ?? "tabs").lowercased()
                 switch subAction {
                 case "tabs", "list":
-                    let tabs = try BrowserBridgeController.shared.listTabs(browser: request.app)
-                    let summaryLines = tabs.map { t in
-                        "\(t.isActive ? "★" : " ") [Win \(t.windowIndex) Tab \(t.tabIndex)] \(t.title) — \(t.url)"
+                    var tabs = try BrowserBridgeController.shared.listTabs(browser: request.app)
+                    // Keep output token-friendly: `--tab <substring>` filters by title/URL, otherwise cap the list.
+                    var truncatedNote = ""
+                    if let f = request.windowTitle, !f.isEmpty {
+                        tabs = tabs.filter { $0.title.localizedCaseInsensitiveContains(f) || $0.url.localizedCaseInsensitiveContains(f) }
+                    } else if tabs.count > 40 {
+                        truncatedNote = "\n… +\(tabs.count - 40) more tabs hidden; narrow with --tab <title/url substring>"
+                        tabs = Array(tabs.prefix(40))
                     }
+                    let summaryLines = tabs.map { t in
+                        "\(t.isActive ? "★" : " ") [Win \(t.windowIndex) Tab \(t.tabIndex)] \(t.title.prefix(80)) — \(t.url.prefix(120))"
+                    } + (truncatedNote.isEmpty ? [] : [truncatedNote])
                     let out = ActionOutcome(
                         action: "browser_tabs",
                         targetDescription: "\(tabs.count) open tab(s) in \(BrowserBridgeController.shared.resolveBrowserAppName(preferred: request.app))",
@@ -488,7 +714,7 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                     guard let url = request.text ?? request.target, !url.isEmpty else {
                         throw OCUError(code: .invalidArguments, message: "browser navigate requires a URL.", recoveryHint: "Pass --url https://example.com")
                     }
-                    let out = try BrowserBridgeController.shared.navigateURL(url, browser: request.app, newTab: request.launch ?? false)
+                    let out = try BrowserBridgeController.shared.navigateURL(url, browser: request.app, newTab: request.launch ?? true)
                     return IPCResponse(id: request.id, ok: true, outcome: out)
                 case "eval", "js":
                     guard let js = request.text ?? request.target, !js.isEmpty else {
@@ -501,6 +727,12 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                         throw OCUError(code: .invalidArguments, message: "browser click requires a CSS selector or text.", recoveryHint: "Pass --selector 'button.submit'")
                     }
                     let out = try BrowserBridgeController.shared.clickDOMSelector(sel, browser: request.app, tabFilter: request.windowTitle)
+                    return IPCResponse(id: request.id, ok: true, outcome: out)
+                case "debug", "launch-debug":
+                    let out = try BrowserBridgeController.shared.launchDebugBrowser(browser: request.app)
+                    return IPCResponse(id: request.id, ok: true, outcome: out)
+                case "status":
+                    let out = ActionOutcome(action: "browser_status", targetDescription: "transport", details: BrowserBridgeController.shared.transportStatus(), elapsedMs: 0)
                     return IPCResponse(id: request.id, ok: true, outcome: out)
                 case "dom", "snapshot":
                     let out = try BrowserBridgeController.shared.extractDOMSummary(browser: request.app, tabFilter: request.windowTitle)
@@ -610,14 +842,31 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                 let outcome = try runHUDDemoShowcase()
                 return IPCResponse(id: request.id, ok: true, outcome: outcome)
 
+            case "insights", "optimize-report":
+                let report = UILearningTelemetry.shared.generateInsightsReport(
+                    appFilter: request.app ?? request.target,
+                    limit: request.clickCount ?? 500
+                )
+                let outcome = ActionOutcome(
+                    action: "insights",
+                    targetDescription: "\(report.analyzedEvents) events analyzed (\(report.learnedScreenCount) screens, \(report.learnedTransitionCount) transitions)",
+                    details: report.formatReadableReport(),
+                    elapsedMs: Int(Date().timeIntervalSince(cmdStart) * 1000)
+                )
+                return IPCResponse(id: request.id, ok: true, outcome: outcome, insights: report)
+
             default:
                 throw OCUError(
                     code: .invalidArguments,
                     message: "Unknown command '\(request.command)'.",
-                    recoveryHint: "Valid commands: status, apps, snapshot, click, move, type, press, scroll, drag, wait, hud_demo."
+                    recoveryHint: "Valid commands: status, apps, snapshot, click, move, type, press, scroll, drag, wait, insights, stream_start, stream_stop, stream_status, hud_demo."
                 )
             }
+            }()
+            recordSuccessTelemetry(response: response)
+            return response
         } catch let ocuErr as OCUError {
+            recordErrorTelemetry(ocuErr)
             return IPCResponse(id: request.id, ok: false, error: ocuErr)
         } catch {
             let wrapped = OCUError(
@@ -625,6 +874,7 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                 message: error.localizedDescription,
                 recoveryHint: "Run 'cux doctor' to verify permissions and system health."
             )
+            recordErrorTelemetry(wrapped)
             return IPCResponse(id: request.id, ok: false, error: wrapped)
         }
     }

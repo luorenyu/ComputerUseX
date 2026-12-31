@@ -107,6 +107,7 @@ public final class KillSwitchMonitor: @unchecked Sendable {
         lock.lock()
         _lastAgentPoint = point
         _lastAgentMoveTime = Date()
+        _ = UserInputArbitrator.shared.currentGeneration
         lock.unlock()
     }
 

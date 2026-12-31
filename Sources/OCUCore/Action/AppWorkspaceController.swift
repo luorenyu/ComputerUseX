@@ -36,12 +36,15 @@ public final class AppWorkspaceController: @unchecked Sendable {
 
     public func focusOrLaunchApp(
         identifierOrName: String,
-        launchIfNeeded: Bool = true
+        launchIfNeeded: Bool = true,
+        forceForeground: Bool = false
     ) throws -> ActionOutcome {
         try AuditAndSecurityGuard.shared.verifyAppAllowed(appName: identifierOrName)
         let startTime = Date()
         let lower = identifierOrName.lowercased()
         let workspace = NSWorkspace.shared
+        let userFrontApp = workspace.frontmostApplication
+        let useBackgroundMode = MouseController.shared.useVirtualCursorByDefault && !forceForeground
 
         if let running = workspace.runningApplications.first(where: { app in
             (app.localizedName?.lowercased() == lower) ||
@@ -54,20 +57,30 @@ public final class AppWorkspaceController: @unchecked Sendable {
             // In default Virtual Cursor / background mode, pin and target the application in the background
             // WITHOUT calling `running.activate()` or `kAXRaiseAction` (which would steal the user's window/input focus
             // or pop minimized windows onto the desktop).
-            if MouseController.shared.useVirtualCursorByDefault {
+            if useBackgroundMode {
                 var scan = AXScanner.shared.scanApplication(
                     appNameFilter: name,
                     maxDepth: 10,
                     maxElements: 40
                 )
                 if !hasOnScreenWindow(pid: pid) || scan.windowFrame == nil {
-                    if reopenAppWindowIfNeeded(pid: pid, appName: name, preserveUserFocus: true) {
+                    if reopenAppWindowIfNeeded(
+                        pid: pid,
+                        appName: name,
+                        preserveUserFocus: true,
+                        preservingFrontmostApp: userFrontApp
+                    ) {
                         scan = AXScanner.shared.scanApplication(
                             appNameFilter: name,
                             maxDepth: 10,
                             maxElements: 40
                         )
                     }
+                }
+                if let front = userFrontApp,
+                   front.processIdentifier != pid,
+                   workspace.frontmostApplication?.processIdentifier != front.processIdentifier {
+                    front.activate()
                 }
                 let wid = scan.windowID ?? UInt32(listRunningApps().first(where: { $0.pid == pid })?.windows.first?.windowId ?? 0)
                 let bounds = scan.windowFrame ?? listRunningApps().first(where: { $0.pid == pid })?.windows.first?.frame ?? PermissionManager.shared.mainScreenBounds()
@@ -139,10 +152,9 @@ public final class AppWorkspaceController: @unchecked Sendable {
         }
 
         // Launch via `/usr/bin/open` (use `-g` in background mode so launching never steals foreground focus)
-        let userFrontApp = workspace.frontmostApplication
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        let bgFlags = MouseController.shared.useVirtualCursorByDefault ? ["-g"] : []
+        let bgFlags = useBackgroundMode ? ["-g"] : []
         if identifierOrName.contains(".") && !identifierOrName.hasSuffix(".app") {
             proc.arguments = bgFlags + ["-b", identifierOrName]
         } else {
@@ -159,7 +171,7 @@ public final class AppWorkspaceController: @unchecked Sendable {
             )
         }
 
-        if MouseController.shared.useVirtualCursorByDefault {
+        if useBackgroundMode {
             for _ in 0..<10 {
                 Thread.sleep(forTimeInterval: 0.15)
                 if let launched = workspace.runningApplications.first(where: { app in
@@ -167,7 +179,10 @@ public final class AppWorkspaceController: @unchecked Sendable {
                     (app.bundleIdentifier?.lowercased() == lower) ||
                     (app.localizedName?.lowercased().contains(lower) == true)
                 }), hasOnScreenWindow(pid: launched.processIdentifier) {
-                    VirtualDisplayManager.shared.tuckWindowUnderFrontmost(pid: launched.processIdentifier)
+                    VirtualDisplayManager.shared.tuckWindowUnderFrontmost(
+                        pid: launched.processIdentifier,
+                        preservingFrontmostApp: userFrontApp
+                    )
                     break
                 }
             }
@@ -181,6 +196,116 @@ public final class AppWorkspaceController: @unchecked Sendable {
         return ActionOutcome(
             action: "launch_app",
             targetDescription: identifierOrName,
+            elapsedMs: Int(Date().timeIntervalSince(startTime) * 1000)
+        )
+    }
+
+    /// Opens a directory or reveals a file in Finder in the background WITHOUT stealing foreground focus from the user's
+    /// active app (such as `飞书` or `Antigravity`). Because macOS Finder often ignores `open -g <folder>` and pops its
+    /// window to the top of the desktop, this method pre-captures the user's active app, opens the folder, immediately
+    /// tucks the Finder window underneath the foreground shield window, and restores the user's active app focus.
+    public func openFolderInBackground(
+        folderPath: String,
+        forceForeground: Bool = false
+    ) throws -> ActionOutcome {
+        try AuditAndSecurityGuard.shared.verifyAppAllowed(appName: "Finder", bundleId: "com.apple.finder")
+        let startTime = Date()
+        let expandedPath = (folderPath as NSString).expandingTildeInPath
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: expandedPath, isDirectory: &isDir) else {
+            throw OCUError(
+                code: .invalidArguments,
+                message: "Path does not exist: \(expandedPath)",
+                recoveryHint: "Provide a valid folder or file path."
+            )
+        }
+
+        let workspace = NSWorkspace.shared
+        let userFrontApp = workspace.frontmostApplication
+        let preserveFocus = MouseController.shared.useVirtualCursorByDefault && !forceForeground
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        var args: [String] = []
+        if preserveFocus {
+            args.append("-g")
+        }
+        if isDir.boolValue {
+            args.append(contentsOf: ["-a", "Finder", expandedPath])
+        } else {
+            args.append(contentsOf: ["-R", expandedPath])
+        }
+        proc.arguments = args
+        try? proc.run()
+        proc.waitUntilExit()
+
+        let finderApp = workspace.runningApplications.first { $0.bundleIdentifier == "com.apple.finder" }
+        let finderPid = finderApp?.processIdentifier ?? 0
+
+        if preserveFocus {
+            if let front = userFrontApp,
+               front.processIdentifier != finderPid,
+               workspace.frontmostApplication?.processIdentifier != front.processIdentifier {
+                front.activate()
+            }
+            for _ in 0..<8 {
+                if finderPid > 0 && hasOnScreenWindow(pid: finderPid) {
+                    VirtualDisplayManager.shared.tuckWindowUnderFrontmost(
+                        pid: finderPid,
+                        preservingFrontmostApp: userFrontApp
+                    )
+                    break
+                }
+                Thread.sleep(forTimeInterval: 0.08)
+            }
+            if let front = userFrontApp,
+               front.processIdentifier != finderPid,
+               workspace.frontmostApplication?.processIdentifier != front.processIdentifier {
+                front.activate()
+            }
+        } else {
+            Thread.sleep(forTimeInterval: 0.20)
+        }
+
+        var wid: UInt32 = 0
+        var bounds = PermissionManager.shared.mainScreenBounds()
+        if finderPid > 0 {
+            let folderName = ((isDir.boolValue ? expandedPath : (expandedPath as NSString).deletingLastPathComponent) as NSString).lastPathComponent
+            let scan = AXScanner.shared.scanApplication(
+                appNameFilter: finderApp?.localizedName ?? "Finder",
+                windowTitleFilter: folderName.isEmpty ? nil : folderName,
+                maxDepth: 10,
+                maxElements: 40
+            )
+            wid = scan.windowID ?? UInt32(listRunningApps().first(where: { $0.pid == finderPid })?.windows.first?.windowId ?? 0)
+            bounds = scan.windowFrame ?? bounds
+            if wid > 0 {
+                MouseController.shared.saveTargetContext(
+                    pid: finderPid,
+                    windowID: wid,
+                    bounds: bounds,
+                    appName: finderApp?.localizedName ?? "Finder"
+                )
+                KillSwitchMonitor.shared.emitHUDEvent(
+                    .pipTargetWindow(
+                        pid: finderPid,
+                        windowID: wid,
+                        appName: finderApp?.localizedName ?? "Finder",
+                        windowTitle: scan.windowTitle,
+                        windowBounds: bounds
+                    )
+                )
+            }
+        }
+
+        KillSwitchMonitor.shared.emitHUDEvent(
+            .statusPill(title: "📂 已后台打开目录", subtitle: (expandedPath as NSString).lastPathComponent)
+        )
+        return ActionOutcome(
+            action: preserveFocus ? "open_folder(background)" : "open_folder",
+            targetDescription: expandedPath,
+            point: bounds.center,
+            details: "pid=\(finderPid), windowID=\(wid), preserveFocus=\(preserveFocus)",
             elapsedMs: Int(Date().timeIntervalSince(startTime) * 1000)
         )
     }
@@ -216,27 +341,63 @@ public final class AppWorkspaceController: @unchecked Sendable {
     }
 
     /// Ensures a running application that currently has 0 open windows across all Spaces (e.g. closed to Dock/tray via Cmd+W or minimized)
-    /// reopens or unminimizes its primary window in the background and tucks it underneath the user's active foreground window (e.g. `Antigravity`).
+    /// reopens or unminimizes its primary window in the background and tucks it underneath the user's active foreground window (e.g. `Antigravity` / `飞书`).
     @discardableResult
     public func reopenAppWindowIfNeeded(
         pid: Int32,
         appName: String,
-        preserveUserFocus: Bool = true
+        preserveUserFocus: Bool = true,
+        preservingFrontmostApp: NSRunningApplication? = nil
     ) -> Bool {
         guard pid > 0 else { return false }
-        if VirtualDisplayManager.shared.ensureWindowUnminimizedInBackground(pid: pid) {
+        let userFrontApp = preservingFrontmostApp ?? NSWorkspace.shared.frontmostApplication
+        if !VirtualDisplayManager.shared.isAppMinimizedOrHidden(pid: pid),
+           !(currentWindowsByPID()[pid] ?? []).isEmpty {
+            // Window already exists (possibly on another Space): never invoke `/usr/bin/open` which triggers a Space switch.
+            return true
+        }
+        if VirtualDisplayManager.shared.ensureWindowUnminimizedInBackground(
+            pid: pid,
+            preservingFrontmostApp: userFrontApp
+        ) {
             return true
         }
         if hasOnScreenWindow(pid: pid) {
             return true
         }
 
-        // Only launch/reopen with `-g` (background, no foreground activation, no Space switch)
         let running = NSWorkspace.shared.runningApplications.first(where: { $0.processIdentifier == pid })
+        let bundleId = running?.bundleIdentifier ?? ""
+        let lowerApp = appName.lowercased()
+        let isFinder = (bundleId == "com.apple.finder") || lowerApp == "finder" || lowerApp == "访达"
+
+        // Special case for Finder (`com.apple.finder`): Finder is always running as the desktop shell.
+        // Calling `/usr/bin/open -g -b com.apple.finder` either fails to open a folder window when 0 windows exist
+        // OR sends `rapp` and steals foreground focus (`⚠️AppActivated(访达)`). Triggering Finder's `File -> New Finder Window`
+        // (`Cmd+N`) via Accessibility Menu Bar creates a folder window cleanly in the background!
+        if preserveUserFocus && isFinder {
+            if AXScanner.shared.performMenuItemNewWindow(pid: pid) {
+                for _ in 0..<6 {
+                    Thread.sleep(forTimeInterval: 0.10)
+                    if hasOnScreenWindow(pid: pid) {
+                        VirtualDisplayManager.shared.tuckWindowUnderFrontmost(
+                            pid: pid,
+                            preservingFrontmostApp: userFrontApp
+                        )
+                        return true
+                    }
+                }
+            }
+        }
+
+        // Only launch/reopen with `-g` (background, no foreground activation, no Space switch)
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         let bgFlags = preserveUserFocus ? ["-g"] : []
-        if let bundleId = running?.bundleIdentifier, !bundleId.isEmpty {
+        if isFinder {
+            let desktopPath = (NSHomeDirectory() as NSString).appendingPathComponent("Desktop")
+            proc.arguments = bgFlags + ["-a", "Finder", desktopPath]
+        } else if !bundleId.isEmpty {
             proc.arguments = bgFlags + ["-b", bundleId]
         } else {
             proc.arguments = bgFlags + ["-a", appName]
@@ -245,13 +406,22 @@ public final class AppWorkspaceController: @unchecked Sendable {
         proc.waitUntilExit()
 
         for _ in 0..<6 {
-            Thread.sleep(forTimeInterval: 0.14)
+            Thread.sleep(forTimeInterval: 0.12)
             if hasOnScreenWindow(pid: pid) {
                 if preserveUserFocus {
-                    VirtualDisplayManager.shared.tuckWindowUnderFrontmost(pid: pid)
+                    VirtualDisplayManager.shared.tuckWindowUnderFrontmost(
+                        pid: pid,
+                        preservingFrontmostApp: userFrontApp
+                    )
                 }
                 return true
             }
+        }
+        if preserveUserFocus,
+           let front = userFrontApp,
+           front.processIdentifier != pid,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier != front.processIdentifier {
+            front.activate()
         }
         return false
     }
@@ -352,7 +522,9 @@ public final class AppWorkspaceController: @unchecked Sendable {
     }
 
     /// Automates the macOS native File Picker (`NSOpenPanel` / `openAndSavePanelService`) in one command:
-    /// sends `Cmd+Shift+G` (Go to Folder), pastes the absolute file path, confirms the path selection, and confirms the Open dialog.
+    /// temporarily focuses the target app if needed, sends `Cmd+Shift+G` (Go to Folder), pastes the absolute
+    /// file path (while preserving the user's clipboard), confirms the path selection, confirms the Open dialog,
+    /// and restores the user's previous foreground app.
     public func uploadFileInOpenPanel(filePath: String, appName: String? = nil) throws -> ActionOutcome {
         let startTime = Date()
         try KillSwitchMonitor.shared.verifySafeToProceed()
@@ -365,8 +537,37 @@ public final class AppWorkspaceController: @unchecked Sendable {
             )
         }
 
-        if let app = appName, !app.isEmpty {
-            _ = try? focusOrLaunchApp(identifierOrName: app, launchIfNeeded: false)
+        let userFrontmostApp = NSWorkspace.shared.frontmostApplication
+        let resolvedAppName: String? = {
+            if let app = appName, !app.isEmpty { return app }
+            if let snapApp = ElementSnapshotStore.shared.currentSnapshot()?.activeApp, !snapApp.isEmpty {
+                return snapApp
+            }
+            return nil
+        }()
+
+        let targetPID: Int32? = {
+            if let name = resolvedAppName {
+                let lower = name.lowercased()
+                if let match = NSWorkspace.shared.runningApplications.first(where: {
+                    ($0.localizedName?.lowercased() == lower) ||
+                    ($0.bundleIdentifier?.lowercased() == lower) ||
+                    ($0.localizedName?.lowercased().contains(lower) == true)
+                }) {
+                    return match.processIdentifier
+                }
+            }
+            return MouseController.shared.lastResolvedTargetContext?.pid
+                ?? ElementSnapshotStore.shared.currentSnapshot()?.activePid
+        }()
+
+        let runningApp = targetPID.flatMap { NSRunningApplication(processIdentifier: $0) }
+        if let appToActivate = runningApp,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier != appToActivate.processIdentifier {
+            appToActivate.activate()
+            Thread.sleep(forTimeInterval: 0.15)
+        } else if let name = resolvedAppName, !name.isEmpty {
+            _ = try? focusOrLaunchApp(identifierOrName: name, launchIfNeeded: false)
             Thread.sleep(forTimeInterval: 0.15)
         }
 
@@ -376,15 +577,36 @@ public final class AppWorkspaceController: @unchecked Sendable {
 
         // 1. Open "Go to Folder" sheet inside macOS NSOpenPanel via Cmd+Shift+G
         _ = try KeyboardController.shared.pressShortcut("cmd+shift+g", virtualCursor: false)
-        Thread.sleep(forTimeInterval: 0.32)
-
-        // 2. Paste the absolute file path and press Return to navigate to and highlight the file
-        _ = try KeyboardController.shared.typeText(expandedPath, clearFirst: true, submit: true, virtualCursor: false)
         Thread.sleep(forTimeInterval: 0.38)
+
+        // 2. Paste the absolute file path via NSPasteboard (preserving previous clipboard text), then submit
+        let pasteboard = NSPasteboard.general
+        let previousString = pasteboard.string(forType: .string)
+        pasteboard.clearContents()
+        if pasteboard.setString(expandedPath, forType: .string) {
+            Thread.sleep(forTimeInterval: 0.03)
+            _ = try KeyboardController.shared.pressShortcut("cmd+v", virtualCursor: false)
+            Thread.sleep(forTimeInterval: 0.15)
+            pasteboard.clearContents()
+            if let old = previousString {
+                pasteboard.setString(old, forType: .string)
+            }
+        } else {
+            _ = try KeyboardController.shared.typeText(expandedPath, clearFirst: true, submit: false, virtualCursor: false)
+            Thread.sleep(forTimeInterval: 0.15)
+        }
+
+        _ = try KeyboardController.shared.pressShortcut("enter", virtualCursor: false)
+        Thread.sleep(forTimeInterval: 0.42)
 
         // 3. Press Return again to confirm the Open dialog
         _ = try KeyboardController.shared.pressShortcut("enter", virtualCursor: false)
-        Thread.sleep(forTimeInterval: 0.18)
+        Thread.sleep(forTimeInterval: 0.20)
+
+        if let userApp = userFrontmostApp,
+           userApp.processIdentifier != runningApp?.processIdentifier {
+            userApp.activate()
+        }
 
         let ms = Int(Date().timeIntervalSince(startTime) * 1000)
         return ActionOutcome(

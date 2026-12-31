@@ -2,7 +2,7 @@ import Foundation
 import OCUCore
 
 struct OCUCLI {
-    static let version = "1.1.0"
+    static let version = "1.2.0"
 
     static func main() {
         var rawArgs = Array(CommandLine.arguments.dropFirst())
@@ -95,7 +95,7 @@ struct OCUCLI {
             "compact", "som", "no-ocr", "full-screen", "dedup-image", "no-dedup-image",
             "right", "middle", "double", "ax-native",
             "virtual", "physical", "submit", "enter", "clear", "no-launch",
-            "finish", "show", "new-tab"
+            "finish", "show", "new-tab", "same-tab", "no-dom", "confirm", "force", "require-focus"
         ]
 
         var i = 0
@@ -143,6 +143,7 @@ struct OCUCLI {
 
         case "apps", "focus":
             let appName = flags["focus"] ?? flags["launch"] ?? flags["app"] ?? positional.first
+            let folderPath = flags["path"] ?? flags["folder"]
             var rx: Double? = nil
             var ry: Double? = nil
             var rw: Double? = nil
@@ -161,7 +162,8 @@ struct OCUCLI {
                 width: rw,
                 height: rh,
                 launch: flags["launch"] != nil || !boolFlags.contains("no-launch"),
-                focus: command == "focus" || flags["focus"] != nil
+                focus: command == "focus" || flags["focus"] != nil || boolFlags.contains("focus"),
+                outputPath: folderPath
             )
 
         case "snapshot", "snap":
@@ -183,6 +185,7 @@ struct OCUCLI {
                 compact: compact,
                 windowOnly: windowOnly,
                 dedupImage: dedupImg,
+                dom: boolFlags.contains("no-dom") ? false : nil,
                 outputPath: flags["output"] ?? flags["out"],
                 agentName: flags["agent"],
                 modelName: flags["model"]
@@ -235,6 +238,14 @@ struct OCUCLI {
                 clickCount: limit
             )
 
+        case "insights", "optimize-report":
+            let limit = Int(flags["limit"] ?? "500") ?? 500
+            return IPCRequest(
+                command: "insights",
+                app: flags["app"] ?? positional.first,
+                clickCount: limit
+            )
+
         case "allow-app":
             return IPCRequest(
                 command: "allow_app",
@@ -257,7 +268,7 @@ struct OCUCLI {
                 role: subAction,
                 target: flags["selector"] ?? argVal,
                 text: argVal,
-                launch: boolFlags.contains("new-tab"),
+                launch: !boolFlags.contains("same-tab"),
                 agentName: flags["agent"],
                 modelName: flags["model"]
             )
@@ -306,16 +317,23 @@ struct OCUCLI {
             }
             let count = Int(flags["count"] ?? "") ?? (boolFlags.contains("double") ? 2 : 1)
             let isVirtual: Bool? = boolFlags.contains("physical") ? false : (boolFlags.contains("virtual") ? true : nil)
+            // `click 2474 607` — positional screen coordinates.
+            let positionalXY: (Double, Double)? = {
+                guard flags["x"] == nil, flags["y"] == nil, flags["target"] == nil, positional.count >= 2,
+                      let px = Double(positional[0]), let py = Double(positional[1]) else { return nil }
+                return (px, py)
+            }()
             return IPCRequest(
                 command: "click",
-                target: flags["target"] ?? positional.first,
-                x: Double(flags["x"] ?? ""),
-                y: Double(flags["y"] ?? ""),
+                target: positionalXY == nil ? (flags["target"] ?? positional.first) : nil,
+                x: positionalXY?.0 ?? Double(flags["x"] ?? ""),
+                y: positionalXY?.1 ?? Double(flags["y"] ?? ""),
                 dx: Double(flags["dx"] ?? flags["offset-x"] ?? ""),
                 dy: Double(flags["dy"] ?? flags["offset-y"] ?? ""),
                 button: btn,
                 clickCount: count,
                 axNative: boolFlags.contains("ax-native"),
+                confirm: boolFlags.contains("confirm") ? true : nil,
                 virtualCursor: isVirtual
             )
 
@@ -349,7 +367,7 @@ struct OCUCLI {
             }
             let isVirtual: Bool? = boolFlags.contains("physical") ? false : (boolFlags.contains("virtual") ? true : nil)
             return IPCRequest(
-                command: "type",
+                command: boolFlags.contains("require-focus") ? "type_verified" : "type",
                 target: targetRef,
                 x: Double(flags["x"] ?? ""),
                 y: Double(flags["y"] ?? ""),
@@ -358,6 +376,7 @@ struct OCUCLI {
                 text: textVal,
                 submit: boolFlags.contains("submit") || boolFlags.contains("enter"),
                 clearFirst: boolFlags.contains("clear"),
+                force: boolFlags.contains("force") ? true : nil,
                 virtualCursor: isVirtual,
                 outputPath: flags["image"] ?? flags["file"]
             )
@@ -412,7 +431,8 @@ struct OCUCLI {
                 x: Double(flags["x"] ?? ""),
                 y: Double(flags["y"] ?? ""),
                 dx: scrollDx,
-                dy: scrollDy
+                dy: scrollDy,
+                text: flags["to"]
             )
 
         case "drag":
@@ -541,6 +561,11 @@ struct OCUCLI {
             }
         }
 
+        if let insights = resp.insights {
+            print(insights.formatReadableReport())
+            return
+        }
+
         if let outcome = resp.outcome {
             let ptStr = outcome.point.map { " @ (\($0.x), \($0.y))" } ?? ""
             print("✅ [\(outcome.action)] \(outcome.targetDescription)\(ptStr) (\(outcome.elapsedMs)ms)")
@@ -591,8 +616,18 @@ struct OCUCLI {
         print("1. [Permissions]")
         print("   • Accessibility (AXUIElement & CGEvent): \(st.accessibilityGranted ? "✅ Ready" : "⚠️  Not Granted (Open System Settings > Privacy > Accessibility)")")
         print("   • Screen Recording (OCR & SoM Capture) : \(st.screenRecordingGranted ? "✅ Ready" : "⚠️  Not Granted (Open System Settings > Privacy > Screen Recording)")")
+        let installedBundle = UnixSocketIPC.resolveDaemonAppBundleURL()
+        let daemonStatusText: String = {
+            if st.daemonConnected {
+                return "✅ Connected (\(st.socketPath))"
+            }
+            if let appURL = installedBundle {
+                return "ℹ️  Not running (will auto-launch \(appURL.lastPathComponent) in background on next action)"
+            }
+            return "ℹ️  Not running (CLI/MCP will execute directly in standalone mode)"
+        }()
         print("2. [Visual HUD Daemon]")
-        print("   • ComputerUseX.app IPC Socket          : \(st.daemonConnected ? "✅ Connected (\(st.socketPath))" : "ℹ️  Not running (CLI/MCP will execute directly in standalone mode)")")
+        print("   • ComputerUseX.app IPC Socket          : \(daemonStatusText)")
         print("3. [Display & Workspace]")
         print("   • Main Display                         : \(Int(st.screenBounds.width))×\(Int(st.screenBounds.height)) logical pts (@\(Int(st.scaleFactor))x Retina)")
         print("   • Active GUI Applications              : \(appsCount) apps detected (frontmost: \(st.activeApp ?? "None"))")
@@ -617,17 +652,20 @@ struct OCUCLI {
                                               Scan UI via AX Tree + Apple Vision OCR and assign @e1..@eN refs
           query [<text>] [--app <name>] [--role <role>] [--window-title <str>] [--compact]
                                               Targeted fast lookup for matching UI elements without full dump
-          click <@eX|label> [--dx <num>] [--dy <num>] [--right] [--double] [--ax-native]
+          click <@eX|label|X Y> [--dx <num>] [--dy <num>] [--right] [--double] [--ax-native] [--confirm]
           click --x <num> --y <num>           Smoothly move cursor with HUD ripple and click target
           move <@eX> [--dx <num>] [--dy <num>] | --x <num> --y <num>
                                               Glide cursor along a cubic Bézier curve to target
           type [<@eX>] [--dx <num>] [--dy <num>] [--x <num> --y <num>] <text> [--clear] [--submit]
-                                              Focus optional @eX (or offset/coords) and type text safely
+                                               Focus optional @eX (or offset/coords) and type text safely
+          type <@eX> <text> --clear --require-focus
+                                               Verify native field focus and value without submitting
           upload-file <path> [--app <name>]   Select and submit a file path in a macOS Open/Save File Dialog
           secondary-action <@eX> [--action <AXShowMenu|AXIncrement|AXDecrement>]
                                               Invoke native AX secondary actions on an element
-          browser <tabs|navigate|eval|click|dom> [arg] [--app <browser>]
-                                              Zero-focus background browser DOM/JS/Tab bridge
+          browser <tabs|navigate|eval|click|dom|debug|status> [arg] [--app <browser>]
+                                              Background browser bridge: CDP (after `browser debug`) with AppleScript fallback.
+                                              `dom` = text snapshot; `click dN` clicks by DOM ref. `snapshot --app Chrome` is DOM-first (--no-dom to force AX+OCR)
           sandbox <status|park|restore> [<app>]
                                               Park/restore background windows in Ghost Space sandbox
           bill [--finish] [--show]            View or finalize current session bill (Agent, Model, Time, Tokens, $ USD)
@@ -644,6 +682,8 @@ struct OCUCLI {
           install-mcp [all|claude|codex|gemini|cursor|windsurf|openclaw|opencode|pi|minimax|harness]
                                               One-click register ComputerUseX MCP & Skills into AI agents
           audit [--limit <N>]                 View recent structured security & action audit log entries
+          insights [--app <name>] [--limit <N>]
+                                              Generate periodic UI continuity & learned-path optimization report
           hud-demo                            Run interactive visual HUD trajectory & ripple showcase
           reset                               Reset Option+Escape emergency Kill Switch
           mcp                                 Start standard Model Context Protocol (MCP) stdio server

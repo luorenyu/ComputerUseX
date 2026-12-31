@@ -66,6 +66,52 @@ public final class ScreenCaptureService: @unchecked Sendable {
 
     private init() {}
 
+    /// Captures and publishes one frame into the live stream. This is an
+    /// opt-in bridge: existing snapshot callers retain their behavior, while
+    /// streaming sessions can consume the latest frame without another
+    /// capture request.
+    @discardableResult
+    public func captureAndPublishFrame(
+        for targetRect: ScreenRect? = nil,
+        pid: Int32? = nil,
+        preferredWindowID: UInt32? = nil,
+        windowOnly: Bool = true
+    ) throws -> DesktopFrame {
+        let captured = try captureDisplayImage(for: targetRect, pid: pid,
+                                               preferredWindowID: preferredWindowID,
+                                               windowOnly: windowOnly)
+        DesktopFrameStream.shared.start()
+        guard let frame = DesktopFrameStream.shared.ingest(image: captured.image,
+                                                            bounds: captured.logicalBounds,
+                                                            scaleFactor: captured.scaleFactor) else {
+            throw OCUError(code: .captureFailed, message: "Live desktop frame stream is not running.", recoveryHint: "Start the frame stream before publishing a capture.")
+        }
+        return frame
+    }
+
+    /// Starts continuous desktop observation for a target window/display.
+    /// Consumers can read `DesktopFrameStream.shared.buffer.latest` without
+    /// issuing a screenshot request for every action step.
+    public func startLiveFrameStream(
+        interval: TimeInterval = 0.1,
+        targetRect: ScreenRect? = nil,
+        pid: Int32? = nil,
+        preferredWindowID: UInt32? = nil,
+        windowOnly: Bool = true
+    ) {
+        DesktopFrameStream.shared.startContinuous(interval: interval) { [weak self] in
+            guard let self else { throw OCUError(code: .captureFailed, message: "Capture service unavailable.", recoveryHint: "Retry the live frame stream.") }
+            let result = try self.captureDisplayImage(for: targetRect, pid: pid,
+                                                       preferredWindowID: preferredWindowID,
+                                                       windowOnly: windowOnly)
+            return (image: result.image, bounds: result.logicalBounds, scaleFactor: result.scaleFactor)
+        }
+    }
+
+    public func stopLiveFrameStream() {
+        DesktopFrameStream.shared.stop()
+    }
+
     /// Captures the target application window (when `windowOnly` is true and `pid`/`targetRect` are known)
     /// or the display containing `targetRect` using native ScreenCaptureKit in-process.
     public func captureDisplayImage(
@@ -347,6 +393,13 @@ public final class ScreenCaptureService: @unchecked Sendable {
                         // If the target window is on another Space (`!scWin.isOnScreen`), never fall through to
                         // capturing `scDisplay` (which would capture the user's current Space instead of the target app!).
                         if !scWin.isOnScreen {
+                            return
+                        }
+                    } else if let targetPid = pid, targetPid > 0, targetRect == nil {
+                        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+                        if targetPid != frontPid {
+                            // Never leak a full-screen screenshot of the user's unrelated foreground app (e.g. Feishu)
+                            // when a background target app (e.g. Finder) currently has 0 open windows.
                             return
                         }
                     }

@@ -16,6 +16,7 @@ public final class SyntheticFocusEnforcer: @unchecked Sendable {
     private var eventCounter: Int64 = 1000
     private var activeStates: [Int32: Bool] = [:]
     private var pinnedWindowsByPid: [Int32: UInt32] = [:]
+    private var lastFocusEnforcedAt: [Int32: TimeInterval] = [:]
     private let setWindowLocationFn: CGEventSetWindowLocationFn?
 
     private init() {
@@ -37,6 +38,12 @@ public final class SyntheticFocusEnforcer: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return pinnedWindowsByPid[pid]
+    }
+
+    public func unpinWindow(forPid pid: Int32) {
+        lock.lock()
+        pinnedWindowsByPid.removeValue(forKey: pid)
+        lock.unlock()
     }
 
     public func nextEventNumber() -> Int64 {
@@ -135,7 +142,10 @@ public final class SyntheticFocusEnforcer: @unchecked Sendable {
     }
 
     /// Returns true if the topmost visible on-screen window containing `point` belongs to `pid`.
+    /// Recognizes `pid`'s own menus/popovers/sheets (`layer >= 0`) as visible, while ignoring transparent overlays
+    /// and ComputerUseX/system panels so partially occluded windows still show desktop HUD where the target is uncovered.
     public func isPointUnoccludedOnScreen(at point: ScreenPoint, forPid pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
         guard let onScreenList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return false
         }
@@ -144,22 +154,92 @@ public final class SyntheticFocusEnforcer: @unchecked Sendable {
             guard let ownerPid = dict[kCGWindowOwnerPID as String] as? Int32,
                   ownerPid != selfPid,
                   let layer = dict[kCGWindowLayer as String] as? Int,
-                  layer == 0,
                   let boundsDict = dict[kCGWindowBounds as String] as? [String: CGFloat] else {
                 continue
             }
+            if let alpha = dict[kCGWindowAlpha as String] as? Double, alpha <= 0.05 {
+                continue
+            }
             let ownerName = (dict[kCGWindowOwnerName as String] as? String) ?? ""
-            let lowerOwner = ownerName.lowercased()
-            if lowerOwner.contains("computerusex") || lowerOwner.contains("opencomputeruse") { continue }
+            if isSystemPanelOrOverlayProcess(pid: ownerPid, ownerName: ownerName) { continue }
+
             let rect = ScreenRect(
                 x: Double(boundsDict["X"] ?? 0),
                 y: Double(boundsDict["Y"] ?? 0),
                 width: Double(boundsDict["Width"] ?? 0),
                 height: Double(boundsDict["Height"] ?? 0)
             )
-            guard rect.width >= 80, rect.height >= 80 else { continue }
-            if rect.contains(point) {
-                return ownerPid == pid
+            if ownerPid == pid {
+                guard layer >= 0, rect.width >= 20, rect.height >= 20 else { continue }
+                if rect.contains(point) {
+                    return true
+                }
+            } else {
+                guard layer >= 0 && layer <= 25, rect.width >= 36, rect.height >= 36 else { continue }
+                if rect.contains(point) {
+                    return false
+                }
+            }
+        }
+        return false
+    }
+
+    /// Per-point visibility routing for desktop Virtual Cursor / Highlight / Click Ripple:
+    /// shows on desktop whenever `point` itself is unoccluded on screen, even if another corner of the window is covered.
+    public func isTargetPointVisibleOnDesktop(point: ScreenPoint, windowID: UInt32?, pid: Int32?) -> Bool {
+        let effWid = windowID ?? 0
+        let effPid = pid ?? 0
+        if effWid == 0 && effPid == 0 {
+            return true
+        }
+        if effPid > 0 {
+            return isPointUnoccludedOnScreen(at: point, forPid: effPid)
+        }
+        if effWid > 0 {
+            return isWindowFrontmostOnScreen(windowID: effWid, pid: 0)
+        }
+        return true
+    }
+
+    /// Returns true if the process is an overlay helper or a macOS system modal/sheet process
+    /// (such as Open/Save file picker or SecurityAgent) attached to an active application.
+    private func isSystemPanelOrOverlayProcess(pid: Int32, ownerName: String) -> Bool {
+        let lowerOwner = ownerName.lowercased()
+        let lowerBundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier?.lowercased() ?? ""
+        let keywords = [
+            "computerusex",
+            "opencomputeruse",
+            "open and save panel",
+            "openandsavepanel",
+            "securityagent",
+            "coreauth",
+            "universalaccess",
+            "screencaptureui",
+            "systemevents"
+        ]
+        return keywords.contains { lowerOwner.contains($0) || lowerBundle.contains($0) }
+    }
+
+    /// Returns true if a macOS native Open/Save panel (`openAndSavePanelService`) is currently visible on screen.
+    public func isOpenOrSavePanelOnScreen() -> Bool {
+        guard let onScreenList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        for dict in onScreenList {
+            guard let ownerPid = dict[kCGWindowOwnerPID as String] as? Int32,
+                  let layer = dict[kCGWindowLayer as String] as? Int,
+                  layer == 0,
+                  let boundsDict = dict[kCGWindowBounds as String] as? [String: CGFloat] else {
+                continue
+            }
+            let w = Double(boundsDict["Width"] ?? 0)
+            let h = Double(boundsDict["Height"] ?? 0)
+            guard w >= 80, h >= 80 else { continue }
+            let ownerName = ((dict[kCGWindowOwnerName as String] as? String) ?? "").lowercased()
+            let bundleId = (NSRunningApplication(processIdentifier: ownerPid)?.bundleIdentifier ?? "").lowercased()
+            if ownerName.contains("open and save panel") || ownerName.contains("openandsavepanel") ||
+               bundleId.contains("openandsavepanel") {
+                return true
             }
         }
         return false
@@ -168,6 +248,7 @@ public final class SyntheticFocusEnforcer: @unchecked Sendable {
     /// Returns true if `windowID` (or any main window of `pid` if `windowID == 0`) is currently on-screen
     /// on the active Space and at the top layer of its desktop/display (not covered by another app's window).
     /// Note: Ignores same-PID helper/overlay windows (such as Feishu's transparent `WatermarkWidget`) and
+    /// attached macOS system panels (`openAndSavePanelService`, `SecurityAgent`), and
     /// does NOT require `pid` to hold global keyboard focus (`frontmostApplication`), because on a multi-monitor
     /// or side-by-side desktop setup the target window can already be completely visible at the top of its screen!
     public func isWindowFrontmostOnScreen(windowID: UInt32, pid: Int32) -> Bool {
@@ -177,26 +258,41 @@ public final class SyntheticFocusEnforcer: @unchecked Sendable {
         }
         let selfPid = ProcessInfo.processInfo.processIdentifier
 
-        // 1. Locate the target window in `onScreenList` to verify it is on the current Space and get its bounds & Z-index
+        // 1. Locate the target window in `onScreenList` to verify it is on the current Space and get its bounds & Z-index.
+        // If `windowID > 0` is stale/missing from `onScreenList`, fall back to matching the topmost layer-0 window of `pid`.
         var targetIndex: Int? = nil
         var targetBounds: ScreenRect? = nil
         var resolvedPid: Int32 = pid
+        var resolvedWindowID: UInt32 = windowID
 
-        for (idx, dict) in onScreenList.enumerated() {
-            guard let ownerPid = dict[kCGWindowOwnerPID as String] as? Int32,
-                  ownerPid != selfPid,
-                  let layer = dict[kCGWindowLayer as String] as? Int,
-                  layer == 0,
-                  let winNum = dict[kCGWindowNumber as String] as? UInt32,
-                  let boundsDict = dict[kCGWindowBounds as String] as? [String: CGFloat] else {
-                continue
-            }
-            let w = Double(boundsDict["Width"] ?? 0)
-            let h = Double(boundsDict["Height"] ?? 0)
-            guard w >= 80, h >= 80 else { continue }
+        func findTarget(matchByWindowID: Bool) {
+            for (idx, dict) in onScreenList.enumerated() {
+                guard let ownerPid = dict[kCGWindowOwnerPID as String] as? Int32,
+                      ownerPid != selfPid,
+                      let layer = dict[kCGWindowLayer as String] as? Int,
+                      layer == 0,
+                      let winNum = dict[kCGWindowNumber as String] as? UInt32,
+                      let boundsDict = dict[kCGWindowBounds as String] as? [String: CGFloat] else {
+                    continue
+                }
+                let w = Double(boundsDict["Width"] ?? 0)
+                let h = Double(boundsDict["Height"] ?? 0)
+                guard w >= 80, h >= 80 else { continue }
 
-            if windowID > 0 {
-                if winNum == windowID {
+                if matchByWindowID {
+                    if winNum == windowID {
+                        targetIndex = idx
+                        targetBounds = ScreenRect(
+                            x: Double(boundsDict["X"] ?? 0),
+                            y: Double(boundsDict["Y"] ?? 0),
+                            width: w,
+                            height: h
+                        )
+                        if resolvedPid <= 0 { resolvedPid = ownerPid }
+                        resolvedWindowID = winNum
+                        break
+                    }
+                } else if pid > 0 && ownerPid == pid {
                     targetIndex = idx
                     targetBounds = ScreenRect(
                         x: Double(boundsDict["X"] ?? 0),
@@ -204,19 +300,17 @@ public final class SyntheticFocusEnforcer: @unchecked Sendable {
                         width: w,
                         height: h
                     )
-                    if resolvedPid <= 0 { resolvedPid = ownerPid }
+                    resolvedWindowID = winNum
                     break
                 }
-            } else if pid > 0 && ownerPid == pid {
-                targetIndex = idx
-                targetBounds = ScreenRect(
-                    x: Double(boundsDict["X"] ?? 0),
-                    y: Double(boundsDict["Y"] ?? 0),
-                    width: w,
-                    height: h
-                )
-                break
             }
+        }
+
+        if windowID > 0 {
+            findTarget(matchByWindowID: true)
+        }
+        if targetIndex == nil && pid > 0 {
+            findTarget(matchByWindowID: false)
         }
 
         // If the target window is not in `onScreenList`, it is minimized to Dock or on another Space
@@ -225,15 +319,14 @@ public final class SyntheticFocusEnforcer: @unchecked Sendable {
         }
         let targetArea = max(1.0, tBounds.width * tBounds.height)
 
-        // 2. Check all normal layer-0 windows ordered ABOVE `windowID` (`0 ..< foundIdx`).
-        // Ignore windows belonging to `ComputerUseX` or the same `resolvedPid` (e.g., Feishu's WatermarkWidget overlay).
-        // If another app's window above `windowID` significantly overlaps `tBounds` (> 8% of area or covers its center),
-        // then `windowID` is occluded/underneath another window. Otherwise it is at the top layer of its desktop!
+        // 2. Check all normal layer-0 windows ordered ABOVE `resolvedWindowID` (`0 ..< foundIdx`).
+        // Ignore helper overlays (`WatermarkWidget`) and macOS system panels (`openAndSavePanelService`, `SecurityAgent`).
+        // Do NOT ignore full-sized sibling windows of the same `resolvedPid` (e.g. user's frontmost Bilibili Chrome window
+        // covering a background Agent Chrome window tucked underneath it).
         for idx in 0..<foundIdx {
             let dict = onScreenList[idx]
             guard let ownerPid = dict[kCGWindowOwnerPID as String] as? Int32,
                   ownerPid != selfPid,
-                  ownerPid != resolvedPid,
                   let layer = dict[kCGWindowLayer as String] as? Int,
                   layer == 0,
                   let boundsDict = dict[kCGWindowBounds as String] as? [String: CGFloat] else {
@@ -242,10 +335,6 @@ public final class SyntheticFocusEnforcer: @unchecked Sendable {
             if let alpha = dict[kCGWindowAlpha as String] as? Double, alpha <= 0.05 {
                 continue
             }
-            let ownerName = (dict[kCGWindowOwnerName as String] as? String) ?? ""
-            let lowerOwner = ownerName.lowercased()
-            if lowerOwner.contains("computerusex") || lowerOwner.contains("opencomputeruse") { continue }
-
             let rect = ScreenRect(
                 x: Double(boundsDict["X"] ?? 0),
                 y: Double(boundsDict["Y"] ?? 0),
@@ -253,6 +342,23 @@ public final class SyntheticFocusEnforcer: @unchecked Sendable {
                 height: Double(boundsDict["Height"] ?? 0)
             )
             guard rect.width >= 80, rect.height >= 80 else { continue }
+
+            let winNum = dict[kCGWindowNumber as String] as? UInt32
+            if ownerPid == resolvedPid {
+                if winNum == resolvedWindowID { continue }
+                let overlap = rect.intersectionArea(with: tBounds)
+                if rect.width >= 400,
+                   rect.height >= 300,
+                   overlap > targetArea * 0.45,
+                   rect.width >= tBounds.width * 0.80,
+                   rect.height >= tBounds.height * 0.80 {
+                    return false
+                }
+                continue
+            }
+
+            let ownerName = (dict[kCGWindowOwnerName as String] as? String) ?? ""
+            if isSystemPanelOrOverlayProcess(pid: ownerPid, ownerName: ownerName) { continue }
 
             let overlap = rect.intersectionArea(with: tBounds)
             if overlap > targetArea * 0.08 || rect.contains(tBounds.center) {
@@ -287,6 +393,23 @@ public final class SyntheticFocusEnforcer: @unchecked Sendable {
             // order its window front and cause macOS WindowServer to switch Spaces away from the user!
             return
         }
+        // Never send synthetic activation while a native Open/Save panel is open (it could yank focus),
+        // and skip AppKitDefined subtype 1/4 when `pid` is already frontmost on screen (which resets Chromium focus to the omnibox).
+        if isOpenOrSavePanelOnScreen() {
+            return
+        }
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+           isWindowFrontmostOnScreen(windowID: effWid, pid: pid) {
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        if let last = lastFocusEnforcedAt[pid], now - last < 0.25 {
+            lock.unlock()
+            return
+        }
+        lastFocusEnforcedAt[pid] = now
+        lock.unlock()
         SpaceFocusMonitor.shared.traceSubStep(
             "enforceBackgroundFocus",
             targetPid: pid,

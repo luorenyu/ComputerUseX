@@ -3,7 +3,7 @@ import Foundation
 public final class MCPServer: @unchecked Sendable {
     public static let shared = MCPServer()
     public static let serverName = "computer-use-x"
-    public static let serverVersion = "1.1.0"
+    public static let serverVersion = "1.2.0"
 
     private init() {}
 
@@ -127,6 +127,10 @@ public final class MCPServer: @unchecked Sendable {
                     "mimeType": "image/png"
                 ])
             }
+        } else if let streaming = resp.streaming,
+                  let data = try? encoder.encode(streaming),
+                  let str = String(data: data, encoding: .utf8) {
+            contentBlocks.append(["type": "text", "text": str])
         } else if let status = resp.status,
                   let data = try? encoder.encode(status),
                   let str = String(data: data, encoding: .utf8) {
@@ -167,6 +171,12 @@ public final class MCPServer: @unchecked Sendable {
         switch normalized {
         case "cux_status":
             return IPCRequest(command: "status")
+        case "cux_stream_start":
+            return IPCRequest(command: "stream_start", windowOnly: arguments["window_only"] as? Bool ?? true, timeout: doubleVal(arguments["interval"]))
+        case "cux_stream_stop":
+            return IPCRequest(command: "stream_stop")
+        case "cux_stream_status":
+            return IPCRequest(command: "stream_status")
         case "cux_apps":
             return IPCRequest(
                 command: "apps",
@@ -175,7 +185,9 @@ public final class MCPServer: @unchecked Sendable {
                 y: doubleVal(arguments["y"]),
                 width: doubleVal(arguments["width"]),
                 height: doubleVal(arguments["height"]),
-                launch: arguments["launch"] as? Bool ?? true
+                launch: arguments["launch"] as? Bool ?? true,
+                focus: arguments["focus"] as? Bool ?? false,
+                outputPath: arguments["path"] as? String
             )
         case "cux_snapshot":
             let winID = intVal(arguments["window_id"]).map { UInt32($0) }
@@ -190,6 +202,7 @@ public final class MCPServer: @unchecked Sendable {
                 compact: arguments["compact"] as? Bool ?? true,
                 windowOnly: arguments["window_only"] as? Bool ?? true,
                 dedupImage: arguments["dedup_image"] as? Bool ?? true,
+                dom: arguments["dom"] as? Bool,
                 outputPath: arguments["output"] as? String,
                 agentName: arguments["agent"] as? String,
                 modelName: arguments["model"] as? String
@@ -202,7 +215,7 @@ public final class MCPServer: @unchecked Sendable {
                 role: arguments["action"] as? String ?? "tabs",
                 target: arguments["selector"] as? String,
                 text: (arguments["url"] as? String) ?? (arguments["js"] as? String) ?? (arguments["selector"] as? String),
-                launch: arguments["new_tab"] as? Bool ?? false
+                launch: arguments["new_tab"] as? Bool ?? true
             )
         case "cux_sandbox":
             return IPCRequest(
@@ -254,7 +267,8 @@ public final class MCPServer: @unchecked Sendable {
                 dy: doubleVal(arguments["dy"]),
                 button: MouseButton(rawValue: btnStr) ?? .left,
                 clickCount: intVal(arguments["count"]) ?? 1,
-                axNative: arguments["ax_native"] as? Bool ?? false
+                axNative: arguments["ax_native"] as? Bool ?? false,
+                confirm: arguments["confirm"] as? Bool
             )
         case "cux_move":
             return IPCRequest(
@@ -267,7 +281,8 @@ public final class MCPServer: @unchecked Sendable {
             )
         case "cux_type":
             return IPCRequest(
-                command: "type",
+                // An older daemon must reject verified input rather than silently treating it as unverified typing.
+                command: arguments["require_focus"] as? Bool == true ? "type_verified" : "type",
                 target: arguments["target"] as? String,
                 x: doubleVal(arguments["x"]),
                 y: doubleVal(arguments["y"]),
@@ -276,6 +291,7 @@ public final class MCPServer: @unchecked Sendable {
                 text: arguments["text"] as? String ?? "",
                 submit: arguments["submit"] as? Bool ?? false,
                 clearFirst: arguments["clear"] as? Bool ?? false,
+                force: arguments["force"] as? Bool,
                 outputPath: (arguments["image"] as? String) ?? (arguments["file"] as? String)
             )
         case "cux_batch":
@@ -299,7 +315,8 @@ public final class MCPServer: @unchecked Sendable {
                 x: doubleVal(arguments["x"]),
                 y: doubleVal(arguments["y"]),
                 dx: doubleVal(arguments["dx"]) ?? 0,
-                dy: doubleVal(arguments["dy"]) ?? -240
+                dy: doubleVal(arguments["dy"]) ?? -240,
+                text: arguments["to"] as? String
             )
         case "cux_drag":
             return IPCRequest(
@@ -376,13 +393,33 @@ public final class MCPServer: @unchecked Sendable {
                 ]
             ],
             [
+                "name": "cux_stream_start",
+                "description": "Start continuous in-memory desktop frame capture for real-time Computer Use verification.",
+                "inputSchema": ["type": "object", "properties": [
+                    "interval": ["type": "number", "description": "Capture interval in seconds (minimum 0.033)."],
+                    "window_only": ["type": "boolean", "description": "Capture the target window when available." ]
+                ]]
+            ],
+            [
+                "name": "cux_stream_stop",
+                "description": "Stop continuous desktop frame capture and clear the in-memory frame buffer.",
+                "inputSchema": ["type": "object", "properties": [:] as [String: Any]]
+            ],
+            [
+                "name": "cux_stream_status",
+                "description": "Get the current continuous desktop frame stream state and buffer status.",
+                "inputSchema": ["type": "object", "properties": [:] as [String: Any]]
+            ],
+            [
                 "name": "cux_apps",
-                "description": "List running macOS GUI apps and their windows, or focus/launch/resize a specific app.",
+                "description": "List running macOS GUI apps and their windows, pin/launch/resize a specific app in the background without stealing focus, or open a folder/file in Finder in the background (`path`). NEVER run bare shell `open <folder>` or `osascript ... activate`, which hijacks the user's foreground window.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "app": ["type": "string", "description": "Optional app name or bundle ID to focus or launch"],
+                        "app": ["type": "string", "description": "Optional app name or bundle ID to target or launch in background"],
+                        "path": ["type": "string", "description": "Optional folder or file path to open/reveal in Finder in the background without stealing foreground focus"],
                         "launch": ["type": "boolean", "description": "Launch the app if not currently running (default: true)"],
+                        "focus": ["type": "boolean", "description": "Bring the window to the foreground instead of background mode (default: false; only set true if user explicitly asked)"],
                         "x": ["type": "number", "description": "Optional window X coordinate to move/resize"],
                         "y": ["type": "number", "description": "Optional window Y coordinate to move/resize"],
                         "width": ["type": "number", "description": "Optional window width"],
@@ -403,6 +440,7 @@ public final class MCPServer: @unchecked Sendable {
                         "window_only": ["type": "boolean", "description": "Capture and OCR only the target app's window to eliminate background desktop noise (default: true)"],
                         "compact": ["type": "boolean", "description": "Return token-compact tabular element output '@eX|src|role|x,y|label' (default: true)"],
                         "ocr": ["type": "boolean", "description": "Include Apple Vision OCR text detection for canvas/custom UI elements (default: true)"],
+                        "dom": ["type": "boolean", "description": "For browser apps, read the page DOM as a text snapshot (no screenshot/OCR, default: true). Set false to force AX + OCR."],
                         "som": ["type": "boolean", "description": "Return a Set-of-Marks (SoM) annotated screenshot with @eX badges and coordinate rulers (default: false)"],
                         "output": ["type": "string", "description": "Optional file path to save the screenshot PNG"]
                     ]
@@ -460,7 +498,8 @@ public final class MCPServer: @unchecked Sendable {
                         "dy": ["type": "number", "description": "Relative Y offset in points from target anchor (e.g. -45 to click above @e37)"],
                         "button": ["type": "string", "enum": ["left", "right", "center"], "description": "Mouse button (default: left)"],
                         "count": ["type": "integer", "description": "Click count: 1 for single click, 2 for double click (default: 1)"],
-                        "ax_native": ["type": "boolean", "description": "Try triggering native kAXPressAction without moving physical mouse first (default: false)"]
+                        "ax_native": ["type": "boolean", "description": "Try triggering native kAXPressAction without moving physical mouse first (default: false)"],
+                        "confirm": ["type": "boolean", "description": "Required to click elements whose label looks destructive/irreversible (Delete, Transfer, 删除...). Only set after the user approved that exact action."]
                     ]
                 ]
             ],
@@ -492,7 +531,9 @@ public final class MCPServer: @unchecked Sendable {
                         "dx": ["type": "number", "description": "Optional relative X offset from target to click before typing"],
                         "dy": ["type": "number", "description": "Optional relative Y offset from target to click before typing"],
                         "clear": ["type": "boolean", "description": "Select all (Cmd+A) and delete existing text before typing (default: false)"],
-                        "submit": ["type": "boolean", "description": "Press Return/Enter after typing (default: false)"]
+                        "submit": ["type": "boolean", "description": "Press Return/Enter after typing (default: false)"],
+                        "force": ["type": "boolean", "description": "Allow unverified focus when typing without a target; not for search or use with require_focus"],
+                        "require_focus": ["type": "boolean", "description": "Verify that the explicit native AX field is focused, replace its value and read it back. Requires target and clear=true; no submit, image, force, or coordinate targeting. Use for search."]
                     ]
                 ]
             ],
@@ -524,7 +565,7 @@ public final class MCPServer: @unchecked Sendable {
             ],
             [
                 "name": "cux_scroll",
-                "description": "Scroll smoothly by pixel delta (dx, dy) at current mouse position or over a target element (@e1).",
+                "description": "Scroll by pixel delta (dx, dy) at the current position or over a target element (@e1), or jump with to=top|bottom. In browsers it uses CDP / DOM scrolling or keys sent to the browser process, so covered windows scroll too.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -532,7 +573,8 @@ public final class MCPServer: @unchecked Sendable {
                         "dx": ["type": "number", "description": "Horizontal scroll delta in pixels (default: 0)"],
                         "target": ["type": "string", "description": "Optional element reference (@e1) to hover before scrolling"],
                         "x": ["type": "number", "description": "Optional X coordinate to hover before scrolling"],
-                        "y": ["type": "number", "description": "Optional Y coordinate to hover before scrolling"]
+                        "y": ["type": "number", "description": "Optional Y coordinate to hover before scrolling"],
+                        "to": ["type": "string", "enum": ["top", "bottom"], "description": "Jump to the top or bottom of the page/view (overrides dx/dy)"]
                     ]
                 ]
             ],
@@ -565,17 +607,17 @@ public final class MCPServer: @unchecked Sendable {
             ],
             [
                 "name": "cux_browser",
-                "description": "Zero-focus background browser DOM/JS bridge for Google Chrome, Arc, Edge, Brave, and Safari. List open tabs, navigate URLs, evaluate JavaScript, extract DOM elements, or click CSS selectors without activating the browser window.",
+                "description": "Zero-focus background browser DOM/JS bridge for Google Chrome, Arc, Edge, Brave, and Safari. List open tabs, navigate URLs, evaluate JavaScript, extract DOM elements, or click CSS selectors without activating the browser window. Uses Chrome DevTools Protocol when Chrome was launched via action 'debug' (port 9222), otherwise AppleScript. Click accepts 'dN' DOM refs from 'dom'.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "action": ["type": "string", "enum": ["tabs", "navigate", "eval", "click", "dom"], "description": "Browser operation (default: tabs)"],
+                        "action": ["type": "string", "enum": ["tabs", "navigate", "eval", "click", "dom", "debug", "status"], "description": "Browser operation (default: tabs)"],
                         "browser": ["type": "string", "description": "Optional browser name ('Google Chrome', 'Safari', 'Arc', 'Microsoft Edge')"],
                         "url": ["type": "string", "description": "URL for 'navigate' action"],
                         "js": ["type": "string", "description": "JavaScript code for 'eval' action"],
                         "selector": ["type": "string", "description": "CSS selector or button text for 'click' action"],
                         "tab_filter": ["type": "string", "description": "Optional tab title or URL substring to target a specific background tab"],
-                        "new_tab": ["type": "boolean", "description": "Open URL in a new background tab (default: false)"]
+                        "new_tab": ["type": "boolean", "description": "Open URL in a new tab (default: true). Set false to replace the current tab."]
                     ]
                 ]
             ],

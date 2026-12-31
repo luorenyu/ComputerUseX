@@ -19,6 +19,7 @@ public final class MouseController: @unchecked Sendable {
 
     private let stateLock = NSLock()
     private var virtualCursorLocation: ScreenPoint? = nil
+    private var lastCursorActivityAt: Date? = nil
     private var lastTargetPid: Int32? = nil
     private var lastTargetWindowID: UInt32? = nil
     private var lastTargetWindowBounds: ScreenRect? = nil
@@ -77,12 +78,40 @@ public final class MouseController: @unchecked Sendable {
         }
         if let pt = cursorPoint {
             virtualCursorLocation = pt
-        } else if virtualCursorLocation == nil || !bounds.contains(virtualCursorLocation!) {
+            lastCursorActivityAt = Date()
+        } else if virtualCursorLocation == nil && bounds.width > 10 && bounds.height > 10 {
             virtualCursorLocation = bounds.center
         }
         persistStateLocked()
         stateLock.unlock()
         SyntheticFocusEnforcer.shared.pinWindow(pid: pid, windowID: windowID)
+    }
+
+    public func currentVirtualCursorSnapshot(sessionIdleThreshold: TimeInterval = 30.0) -> (location: ScreenPoint?, isSessionActive: Bool) {
+        stateLock.lock()
+        let loc = virtualCursorLocation
+        let activity = lastCursorActivityAt
+        stateLock.unlock()
+        guard let loc = loc else { return (nil, false) }
+        if let act = activity {
+            return (loc, Date().timeIntervalSince(act) <= sessionIdleThreshold)
+        }
+        return (loc, false)
+    }
+
+    public func commitVirtualCursorLocation(_ point: ScreenPoint) {
+        stateLock.lock()
+        virtualCursorLocation = point
+        lastCursorActivityAt = Date()
+        persistStateLocked()
+        stateLock.unlock()
+    }
+
+    public func resetVirtualCursorForTesting(location: ScreenPoint?, lastActivity: Date? = nil) {
+        stateLock.lock()
+        virtualCursorLocation = location
+        lastCursorActivityAt = lastActivity
+        stateLock.unlock()
     }
 
     public var currentVirtualOrPhysicalLocation: ScreenPoint {
@@ -158,16 +187,19 @@ public final class MouseController: @unchecked Sendable {
 
     public func moveSmoothly(
         to destination: ScreenPoint,
-        duration: TimeInterval = 0.18,
+        duration: TimeInterval? = nil,
         virtualCursor: Bool? = nil,
         windowID: UInt32? = nil,
         pid: Int32? = nil,
-        label: String? = nil
+        label: String? = nil,
+        targetRect: ScreenRect? = nil
     ) throws {
+        let actionGeneration = UserInputArbitrator.shared.beginAgentAction()
         let isVirtual = virtualCursor ?? useVirtualCursorByDefault
+        try RealtimeSafetyMonitor.shared.require("move", target: label)
         if isVirtual {
             try KillSwitchMonitor.shared.verifySafeToProceed()
-            let rawStart = currentVirtualOrPhysicalLocation
+            guard UserInputArbitrator.shared.canContinue(agentGeneration: actionGeneration) else { throw OCUError(code: .actionFailed, message: "User input took control during agent movement.", recoveryHint: "Retry after the user releases control.") }
             let pref = resolveEffectivePreferredTarget(at: destination, explicitPid: pid)
             let resolvedWin = SyntheticFocusEnforcer.shared.resolveTargetWindow(
                 at: destination,
@@ -177,33 +209,13 @@ public final class MouseController: @unchecked Sendable {
             let effWinID = windowID ?? resolvedWin?.windowID
             let effPid = pref.pid ?? resolvedWin?.pid
 
-            // Never animate the virtual cursor across two different monitors (which would cause HUD/cursor screen jumping)
-            let destDisplayID = PermissionManager.shared.displayContaining(point: destination).id
-            let startDisplayID = PermissionManager.shared.displayContaining(point: rawStart).id
-            let start: ScreenPoint
-            if startDisplayID != destDisplayID {
-                if let rw = resolvedWin, PermissionManager.shared.displayContaining(point: rw.bounds.center).id == destDisplayID {
-                    start = rw.bounds.center
-                } else {
-                    start = ScreenPoint(x: destination.x - 28.0, y: destination.y - 20.0)
-                }
-            } else {
-                start = rawStart
-            }
-            let distance = start.distance(to: destination)
-
-            stateLock.lock()
             if let rw = resolvedWin {
-                lastTargetPid = rw.pid
-                lastTargetWindowID = rw.windowID
-                lastTargetWindowBounds = rw.bounds
-                lastTargetAppName = rw.appName
-            }
-            virtualCursorLocation = destination
-            persistStateLocked()
-            stateLock.unlock()
-
-            if let rw = resolvedWin {
+                saveTargetContext(
+                    pid: rw.pid,
+                    windowID: rw.windowID,
+                    bounds: rw.bounds,
+                    appName: rw.appName
+                )
                 KillSwitchMonitor.shared.emitHUDEvent(
                     .pipTargetWindow(
                         pid: rw.pid,
@@ -215,33 +227,14 @@ public final class MouseController: @unchecked Sendable {
                 )
             }
 
-            if distance < 2.0 {
-                KillSwitchMonitor.shared.emitHUDEvent(
-                    .virtualCursorMove(point: destination, windowID: effWinID, pid: effPid, tiltAngle: 0.0, label: label)
-                )
-                return
-            }
-
-            let steps = max(8, min(20, Int(distance / 42.0) + 6))
-            let points = CubicBezierTrajectory.sample(from: start, to: destination, steps: steps)
-            let stepInterval = max(0.005, duration / Double(points.count))
-
-            KillSwitchMonitor.shared.emitHUDEvent(.setActiveGlow(true))
-
-            var prev = start
-            for pt in points {
-                try KillSwitchMonitor.shared.verifySafeToProceed()
-                let vx = pt.x - prev.x
-                let tilt = max(-18.0, min(18.0, vx * 0.45))
-                KillSwitchMonitor.shared.emitHUDEvent(
-                    .virtualCursorMove(point: pt, windowID: effWinID, pid: effPid, tiltAngle: tilt, label: nil)
-                )
-                prev = pt
-                Thread.sleep(forTimeInterval: stepInterval)
-            }
-
-            KillSwitchMonitor.shared.emitHUDEvent(
-                .virtualCursorMove(point: destination, windowID: effWinID, pid: effPid, tiltAngle: 0.0, label: nil)
+            _ = try ActionVisualChoreographer.shared.glideVirtualCursor(
+                to: destination,
+                durationOverride: duration,
+                targetRect: targetRect,
+                targetLabel: label,
+                windowID: effWinID,
+                pid: effPid,
+                windowBounds: resolvedWin?.bounds
             )
             return
         }
@@ -250,8 +243,9 @@ public final class MouseController: @unchecked Sendable {
         try KillSwitchMonitor.shared.verifySafeToProceed()
         let start = PermissionManager.shared.currentMouseLocation()
         let distance = start.distance(to: destination)
+        let effectiveDuration = duration ?? ActionVisualChoreographer.shared.effectiveProfile.glideDuration(forDistance: distance, isBatchStep: ActionVisualChoreographer.shared.isBatchContext)
 
-        if distance < 2.0 {
+        if distance < 2.0 || effectiveDuration <= 0.005 {
             postMouseMove(to: destination)
             KillSwitchMonitor.shared.recordAgentMousePosition(destination)
             return
@@ -259,16 +253,32 @@ public final class MouseController: @unchecked Sendable {
 
         let steps = max(6, min(24, Int(distance / 40.0) + 6))
         let points = CubicBezierTrajectory.sample(from: start, to: destination, steps: steps)
-        let stepInterval = max(0.005, duration / Double(points.count))
+        let stepInterval = max(0.005, effectiveDuration / Double(points.count))
 
         KillSwitchMonitor.shared.emitHUDEvent(.setActiveGlow(true))
 
         for pt in points {
             try KillSwitchMonitor.shared.verifySafeToProceed()
+            guard UserInputArbitrator.shared.canContinue(agentGeneration: actionGeneration) else { throw OCUError(code: .actionFailed, message: "User input took control during agent movement.", recoveryHint: "Retry after the user releases control.") }
             postMouseMove(to: pt)
             KillSwitchMonitor.shared.recordAgentMousePosition(pt)
             Thread.sleep(forTimeInterval: stepInterval)
         }
+    }
+
+    /// Destructive-action guard: clicking an element whose label reads like delete / transfer / 删除 needs `--confirm`.
+    /// Disable globally with `CUX_CONFIRM_DESTRUCTIVE=0`.
+    static var destructiveGuardEnabled: Bool {
+        ProcessInfo.processInfo.environment["CUX_CONFIRM_DESTRUCTIVE"] != "0"
+    }
+
+    static func isDestructiveLabel(_ label: String) -> Bool {
+        let l = label.lowercased()
+        guard !l.isEmpty, l.count <= 80 else { return false }
+        let words = ["delete", "remove", "erase", "destroy", "purge", "wipe", "transfer ownership", "deactivate",
+                     "revoke", "permanently", "unsubscribe", "close account", "drop table",
+                     "删除", "移除", "清空", "销毁", "注销", "转让", "彻底", "永久", "停用", "解除绑定"]
+        return words.contains { l.contains($0) }
     }
 
     public func click(
@@ -280,10 +290,13 @@ public final class MouseController: @unchecked Sendable {
         button: MouseButton = .left,
         clickCount: Int = 1,
         axNative: Bool = false,
-        virtualCursor: Bool? = nil
+        virtualCursor: Bool? = nil,
+        confirm: Bool = false
     ) throws -> ActionOutcome {
         let startTime = Date()
+        let actionGeneration = UserInputArbitrator.shared.beginAgentAction()
         let isVirtual = virtualCursor ?? useVirtualCursorByDefault
+        try RealtimeSafetyMonitor.shared.require("click", target: target)
         if isVirtual {
             try KillSwitchMonitor.shared.verifySafeToProceed()
         } else {
@@ -291,7 +304,7 @@ public final class MouseController: @unchecked Sendable {
         }
 
         var resolvedElement: UIElementRef? = nil
-        let targetPoint: ScreenPoint
+        var targetPoint: ScreenPoint
         let targetDesc: String
         let offsetX = dx ?? 0
         let offsetY = dy ?? 0
@@ -300,6 +313,13 @@ public final class MouseController: @unchecked Sendable {
         if let targetRef = target, !targetRef.isEmpty {
             let el = try ElementSnapshotStore.shared.resolveTarget(targetRef)
             try KillSwitchMonitor.shared.verifyAppAllowed(el.appName)
+            if !confirm, Self.destructiveGuardEnabled, Self.isDestructiveLabel(el.label) {
+                throw OCUError(
+                    code: .confirmationRequired,
+                    message: "\(el.ref) \"\(el.label)\" looks destructive or irreversible; not clicked.",
+                    recoveryHint: "Ask the user to approve this exact action, then repeat the click with --confirm (MCP: confirm=true)."
+                )
+            }
             resolvedElement = el
             targetPoint = ScreenPoint(x: el.centerPoint.x + offsetX, y: el.centerPoint.y + offsetY)
             if hasOffset {
@@ -314,6 +334,31 @@ public final class MouseController: @unchecked Sendable {
             let current = isVirtual ? currentVirtualOrPhysicalLocation : PermissionManager.shared.currentMouseLocation()
             targetPoint = ScreenPoint(x: current.x + offsetX, y: current.y + offsetY)
             targetDesc = "current (\(Int(targetPoint.x)), \(Int(targetPoint.y)))"
+        }
+
+        // Pre-scroll DOM element into view BEFORE cursor glide so live screen rect matches actual post-scroll location!
+        var preparedDOMTarget: BrowserBridgeController.PreparedDOMTarget? = nil
+        var highlightRect: ScreenRect? = resolvedElement?.frame
+        if let el = resolvedElement,
+           el.source == .dom,
+           let domRef = el.domRef,
+           button == .left,
+           clickCount == 1,
+           !hasOffset {
+            do {
+                let prepared = try BrowserBridgeController.shared.prepareDOMRefForClick(domRef, browser: el.appName, tabFilter: nil)
+                preparedDOMTarget = prepared
+                targetPoint = prepared.screenRect.center
+                highlightRect = prepared.screenRect
+            } catch let err as OCUError where err.code == .elementStale {
+                throw err
+            } catch {
+                // Transport unavailable: continue with snapshot coordinates below.
+            }
+        }
+
+        if highlightRect == nil {
+            highlightRect = ScreenRect(x: targetPoint.x - 16.0, y: targetPoint.y - 16.0, width: 32.0, height: 32.0)
         }
 
         let pref = resolveEffectivePreferredTarget(
@@ -331,8 +376,7 @@ public final class MouseController: @unchecked Sendable {
                 pid: wc.pid,
                 windowID: wc.windowID,
                 bounds: wc.bounds,
-                appName: wc.appName,
-                cursorPoint: targetPoint
+                appName: wc.appName
             )
 
             KillSwitchMonitor.shared.emitHUDEvent(
@@ -346,41 +390,10 @@ public final class MouseController: @unchecked Sendable {
             )
         }
 
-        KillSwitchMonitor.shared.emitHUDEvent(
-            .statusPill(
-                title: "🖱️ \(isVirtual ? "[虚拟指针]" : "") 点击 \(targetDesc)",
-                subtitle: "\(button.rawValue) ×\(clickCount)"
-            )
-        )
-
-        // Step 1: Always glide the cursor to the destination FIRST so visual perception matches action timing
-        try moveSmoothly(
-            to: targetPoint,
-            duration: 0.18,
-            virtualCursor: isVirtual,
-            windowID: winContext?.windowID,
-            pid: winContext?.pid,
-            label: nil
-        )
-
-        // Step 2: Brief settle pause (65ms) so the cursor visually lands on the target before pressing
-        Thread.sleep(forTimeInterval: 0.065)
-
-        if let el = resolvedElement {
-            KillSwitchMonitor.shared.emitHUDEvent(
-                .highlightElement(rect: el.frame, label: el.label)
-            )
-        }
-
-        // Step 3: Trigger press visual feedback + click ripple at the exact landed position
-        if isVirtual, let wc = winContext {
-            KillSwitchMonitor.shared.emitHUDEvent(
-                .virtualCursorPress(point: targetPoint, windowID: wc.windowID, isPressed: true)
-            )
-        }
-        KillSwitchMonitor.shared.emitHUDEvent(
-            .clickRipple(point: targetPoint, button: button, clickCount: clickCount)
-        )
+        let effPid = winContext?.pid ?? resolvedElement?.pid ?? pref.pid ?? ElementSnapshotStore.shared.currentSnapshot()?.activePid ?? 0
+        let effWid = winContext?.windowID ?? resolvedElement?.windowID ?? lastTargetWindowID ?? ElementSnapshotStore.shared.currentSnapshot()?.windowID ?? 0
+        let effBounds = winContext?.bounds ?? lastTargetWindowBounds ?? ElementSnapshotStore.shared.currentSnapshot()?.screenBounds ?? ScreenRect(x: 0, y: 0, width: 1200, height: 800)
+        let effAppName = winContext?.appName ?? resolvedElement?.appName ?? pref.appName ?? ElementSnapshotStore.shared.currentSnapshot()?.activeApp
 
         let userFrontmostApp = NSWorkspace.shared.frontmostApplication
         let isBackgroundWindow: Bool = {
@@ -400,138 +413,169 @@ public final class MouseController: @unchecked Sendable {
             }
         }
 
-        // Step 4: Execute the actual click after the cursor has landed and pressed
-        if (axNative || isVirtual) && !hasOffset,
-           let el = resolvedElement,
-           el.source == .ax,
-           button == .left,
-           clickCount == 1 {
-            if AXScanner.shared.performNativePress(ref: el.ref) {
-                restoreUserFocusIfNeeded(el.pid)
-                if isVirtual, let wc = winContext {
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.14) {
-                        KillSwitchMonitor.shared.emitHUDEvent(
-                            .virtualCursorPress(point: targetPoint, windowID: wc.windowID, isPressed: false)
-                        )
+        return try ActionVisualChoreographer.shared.performVisualClick(
+            at: targetPoint,
+            targetRect: highlightRect,
+            targetLabel: resolvedElement?.label ?? targetDesc,
+            statusTitle: "🖱️ \(isVirtual ? "[虚拟指针]" : "") 点击 \(targetDesc)",
+            statusSubtitle: "\(button.rawValue) ×\(clickCount)",
+            button: button,
+            clickCount: clickCount,
+            windowID: effWid,
+            pid: effPid,
+            windowBounds: effBounds,
+            virtualCursor: isVirtual
+        ) {
+            guard UserInputArbitrator.shared.canContinue(agentGeneration: actionGeneration) else { throw OCUError(code: .actionFailed, message: "User input took control before agent click.", recoveryHint: "Retry after the user releases control.") }
+            if let prepared = preparedDOMTarget {
+                do {
+                    let domOutcome = try BrowserBridgeController.shared.executePreparedDOMClick(prepared, tabFilter: nil)
+                    KillSwitchMonitor.shared.logAction("🖱️ DOM click \(targetDesc)")
+                    return ActionOutcome(
+                        action: domOutcome.action,
+                        targetDescription: targetDesc,
+                        point: targetPoint,
+                        details: domOutcome.details,
+                        elapsedMs: Int(Date().timeIntervalSince(startTime) * 1000)
+                    )
+                } catch let err as OCUError where err.code == .elementStale {
+                    throw err
+                } catch {
+                    // Transport unavailable: continue with coordinate-based click below.
+                }
+            }
+
+            if (axNative || isVirtual) && !hasOffset,
+               let el = resolvedElement,
+               el.source == .ax,
+               button == .left,
+               clickCount == 1 {
+                let isBrowserOnCurrentSpace = BrowserBridgeController.shared.isBrowserApp(el.appName, pid: el.pid)
+                    && SpaceFocusMonitor.shared.isWindowOnCurrentSpace(windowID: winContext?.windowID ?? el.windowID ?? 0, pid: el.pid)
+                if (axNative || !isBrowserOnCurrentSpace),
+                   AXScanner.shared.performNativePress(ref: el.ref) {
+                    restoreUserFocusIfNeeded(el.pid)
+                    let ms = Int(Date().timeIntervalSince(startTime) * 1000)
+                    KillSwitchMonitor.shared.logAction("🖱️ AXPress \(targetDesc)")
+                    return ActionOutcome(
+                        action: "click(ax-native)",
+                        targetDescription: targetDesc,
+                        point: targetPoint,
+                        details: "Triggered native kAXPressAction (background=\(isBackgroundWindow))",
+                        elapsedMs: ms
+                    )
+                }
+            }
+
+            if isVirtual {
+                var detailParts: [String] = ["mode=virtual", "pid=\(effPid)", "windowID=\(effWid)"]
+
+                var nativeOrDomHandled = false
+                let isBrowserOnSpace = BrowserBridgeController.shared.isBrowserApp(effAppName, pid: effPid)
+                    && SpaceFocusMonitor.shared.isWindowOnCurrentSpace(windowID: effWid, pid: effPid)
+                if button == .left && clickCount == 1 && effPid > 0 && (!isBrowserOnSpace || axNative) {
+                    if let axHitDesc = AXScanner.shared.performNativePressAtPosition(pid: effPid, point: targetPoint) {
+                        detailParts.append("axHit=\(axHitDesc)")
+                        nativeOrDomHandled = true
+                    } else if BrowserBridgeController.shared.isBrowserApp(effAppName, pid: effPid),
+                              let domHit = BrowserBridgeController.shared.clickAtScreenPointOrLabel(
+                                  point: targetPoint,
+                                  windowBounds: effBounds,
+                                  label: resolvedElement?.label,
+                                  browser: effAppName
+                              ) {
+                        detailParts.append("domHit=\(domHit)")
+                        nativeOrDomHandled = true
                     }
                 }
+
+                defer { restoreUserFocusIfNeeded(effPid) }
+                let dispatch = try Self.dispatchVirtualClick(
+                    nativeHandled: nativeOrDomHandled,
+                    hasWindow: effPid > 0 && effWid > 0,
+                    onCurrentSpace: SpaceFocusMonitor.shared.isWindowOnCurrentSpace(windowID: effWid, pid: effPid)
+                ) {
+                    AXScanner.shared.focusElementAtPosition(pid: effPid, point: targetPoint)
+                    SyntheticFocusEnforcer.shared.performBackgroundClick(
+                        at: targetPoint,
+                        button: button,
+                        clickCount: clickCount,
+                        pid: effPid,
+                        windowID: effWid,
+                        windowBounds: effBounds
+                    )
+                }
+                detailParts.append("dispatch=\(dispatch)")
+
                 let ms = Int(Date().timeIntervalSince(startTime) * 1000)
-                KillSwitchMonitor.shared.logAction("🖱️ AXPress \(targetDesc)")
+                KillSwitchMonitor.shared.logAction("🖱️ [Virtual] Clicked \(targetDesc) -> PID \(effPid) Win #\(effWid)")
                 return ActionOutcome(
-                    action: "click(ax-native)",
+                    action: "click(virtual)",
                     targetDescription: targetDesc,
                     point: targetPoint,
-                    details: "Triggered native kAXPressAction (background=\(isBackgroundWindow))",
+                    details: detailParts.joined(separator: ", "),
                     elapsedMs: ms
                 )
             }
-        }
 
-        if isVirtual {
-            let effPid = winContext?.pid ?? resolvedElement?.pid ?? pref.pid ?? ElementSnapshotStore.shared.currentSnapshot()?.activePid ?? 0
-            let effWid = winContext?.windowID ?? resolvedElement?.windowID ?? lastTargetWindowID ?? ElementSnapshotStore.shared.currentSnapshot()?.windowID ?? 0
-            let effBounds = winContext?.bounds ?? lastTargetWindowBounds ?? ElementSnapshotStore.shared.currentSnapshot()?.screenBounds ?? ScreenRect(x: 0, y: 0, width: 1200, height: 800)
-            let effAppName = winContext?.appName ?? resolvedElement?.appName ?? pref.appName ?? ElementSnapshotStore.shared.currentSnapshot()?.activeApp
+            let cgPoint = targetPoint.cgPoint
+            let (downType, upType, cgButton) = mouseEventTypes(for: button)
 
-            var detailParts: [String] = ["mode=virtual", "pid=\(effPid)", "windowID=\(effWid)"]
-
-            // For raw coordinates (e.g. click 2733 611) or OCR elements (@e102 [ocrText: 填写评价]) in virtual mode:
-            // 1. Try position-based Accessibility hit-test press (`AXUIElementCopyElementAtPosition` -> `kAXPressAction`),
-            //    which triggers Chromium/WebKit/Electron's native Blink `kDoDefault` click even in the background!
-            var nativeOrDomHandled = false
-            if button == .left && clickCount == 1 && effPid > 0 {
-                if let axHitDesc = AXScanner.shared.performNativePressAtPosition(pid: effPid, point: targetPoint) {
-                    detailParts.append("axHit=\(axHitDesc)")
-                    nativeOrDomHandled = true
-                } else if BrowserBridgeController.shared.isBrowserApp(effAppName, pid: effPid),
-                          let domHit = BrowserBridgeController.shared.clickAtScreenPointOrLabel(
-                              point: targetPoint,
-                              windowBounds: effBounds,
-                              label: resolvedElement?.label,
-                              browser: effAppName
-                          ) {
-                    detailParts.append("domHit=\(domHit)")
-                    nativeOrDomHandled = true
-                }
-            }
-
-            // 2. Focus the element at `targetPoint`, and only fall back to process-targeted synthesized mouse events (`postToPid`)
-            //    if neither native AX press nor Browser DOM click handled the action AND the window is on the current Space
-            //    (sending synthesized mouse/activation events to an off-Space Electron window causes macOS to switch Spaces!).
-            if effPid > 0 {
-                AXScanner.shared.focusElementAtPosition(pid: effPid, point: targetPoint)
-                if !nativeOrDomHandled {
-                    if SpaceFocusMonitor.shared.isWindowOnCurrentSpace(windowID: effWid, pid: effPid) {
-                        SyntheticFocusEnforcer.shared.performBackgroundClick(
-                            at: targetPoint,
-                            button: button,
-                            clickCount: clickCount,
-                            pid: effPid,
-                            windowID: effWid,
-                            windowBounds: effBounds
-                        )
-                    } else {
-                        detailParts.append("crossSpaceSafe=ax-only")
-                        SpaceFocusMonitor.shared.recordSubStepMarker("performBackgroundClick(skipped-crossSpace)")
+            for i in 1...max(1, clickCount) {
+                try KillSwitchMonitor.shared.verifySafeToProceed()
+                if let downEvent = CGEvent(
+                    mouseEventSource: nil,
+                    mouseType: downType,
+                    mouseCursorPosition: cgPoint,
+                    mouseButton: cgButton
+                ), let upEvent = CGEvent(
+                    mouseEventSource: nil,
+                    mouseType: upType,
+                    mouseCursorPosition: cgPoint,
+                    mouseButton: cgButton
+                ) {
+                    downEvent.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+                    upEvent.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+                    downEvent.post(tap: .cghidEventTap)
+                    Thread.sleep(forTimeInterval: 0.025)
+                    upEvent.post(tap: .cghidEventTap)
+                    if i < clickCount {
+                        Thread.sleep(forTimeInterval: 0.04)
                     }
                 }
             }
 
-            restoreUserFocusIfNeeded(effPid)
-
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.14) {
-                KillSwitchMonitor.shared.emitHUDEvent(
-                    .virtualCursorPress(point: targetPoint, windowID: effWid, isPressed: false)
-                )
-            }
+            KillSwitchMonitor.shared.recordAgentMousePosition(targetPoint)
             let ms = Int(Date().timeIntervalSince(startTime) * 1000)
-            KillSwitchMonitor.shared.logAction("🖱️ [Virtual] Clicked \(targetDesc) -> PID \(effPid) Win #\(effWid)")
+            KillSwitchMonitor.shared.logAction("🖱️ Clicked \(targetDesc)")
             return ActionOutcome(
-                action: "click(virtual)",
+                action: "click",
                 targetDescription: targetDesc,
                 point: targetPoint,
-                details: detailParts.joined(separator: ", "),
+                details: "button=\(button.rawValue), count=\(clickCount)",
                 elapsedMs: ms
             )
         }
+    }
 
-        let cgPoint = targetPoint.cgPoint
-        let (downType, upType, cgButton) = mouseEventTypes(for: button)
-
-        for i in 1...max(1, clickCount) {
-            try KillSwitchMonitor.shared.verifySafeToProceed()
-            if let downEvent = CGEvent(
-                mouseEventSource: nil,
-                mouseType: downType,
-                mouseCursorPosition: cgPoint,
-                mouseButton: cgButton
-            ), let upEvent = CGEvent(
-                mouseEventSource: nil,
-                mouseType: upType,
-                mouseCursorPosition: cgPoint,
-                mouseButton: cgButton
-            ) {
-                downEvent.setIntegerValueField(.mouseEventClickState, value: Int64(i))
-                upEvent.setIntegerValueField(.mouseEventClickState, value: Int64(i))
-                downEvent.post(tap: .cghidEventTap)
-                Thread.sleep(forTimeInterval: 0.025)
-                upEvent.post(tap: .cghidEventTap)
-                if i < clickCount {
-                    Thread.sleep(forTimeInterval: 0.04)
-                }
-            }
+    static func dispatchVirtualClick(
+        nativeHandled: Bool,
+        hasWindow: Bool,
+        onCurrentSpace: @autoclosure () -> Bool,
+        dispatch: () -> Void
+    ) throws -> String {
+        if nativeHandled { return "native" }
+        guard hasWindow else {
+            throw OCUError(code: .actionNotDispatched, message: "No target window for the background click.",
+                           recoveryHint: "Take a fresh snapshot of the intended window before retrying.")
         }
-
-        KillSwitchMonitor.shared.recordAgentMousePosition(targetPoint)
-        let ms = Int(Date().timeIntervalSince(startTime) * 1000)
-        KillSwitchMonitor.shared.logAction("🖱️ Clicked \(targetDesc)")
-        return ActionOutcome(
-            action: "click",
-            targetDescription: targetDesc,
-            point: targetPoint,
-            details: "button=\(button.rawValue), count=\(clickCount)",
-            elapsedMs: ms
-        )
+        guard onCurrentSpace() else {
+            SpaceFocusMonitor.shared.recordSubStepMarker("performBackgroundClick(skipped-crossSpace)")
+            throw OCUError(code: .actionNotDispatched, message: "Background click was not sent: the target window is on another desktop Space and no native action handled it.",
+                           recoveryHint: "Do not type or press Return. Ask the user to bring that window onto the current Space, then take a fresh snapshot.")
+        }
+        dispatch()
+        return "mouse-events-posted"
     }
 
     public func drag(
@@ -540,29 +584,94 @@ public final class MouseController: @unchecked Sendable {
         duration: TimeInterval = 0.30
     ) throws -> ActionOutcome {
         let startTime = Date()
+        let actionGeneration = UserInputArbitrator.shared.beginAgentAction()
         try KillSwitchMonitor.shared.verifySafeToProceed()
+        try RealtimeSafetyMonitor.shared.require("drag")
 
-        KillSwitchMonitor.shared.emitHUDEvent(
-            .statusPill(
-                title: "✊ 拖拽操作",
-                subtitle: "(\(Int(startPoint.x)),\(Int(startPoint.y))) → (\(Int(endPoint.x)),\(Int(endPoint.y)))"
+        let startWin = SyntheticFocusEnforcer.shared.resolveTargetWindow(at: startPoint, preferredPid: lastTargetPid)
+        if let rw = startWin {
+            saveTargetContext(pid: rw.pid, windowID: rw.windowID, bounds: rw.bounds, appName: rw.appName)
+            KillSwitchMonitor.shared.emitHUDEvent(
+                .pipTargetWindow(pid: rw.pid, windowID: rw.windowID, appName: rw.appName, windowTitle: nil, windowBounds: rw.bounds)
             )
-        )
+        }
 
-        try moveSmoothly(to: startPoint, duration: 0.14)
-        Thread.sleep(forTimeInterval: 0.05)
-        KillSwitchMonitor.shared.emitHUDEvent(.clickRipple(point: startPoint, button: .left, clickCount: 1))
+        let startHighlight = ScreenRect(x: startPoint.x - 16, y: startPoint.y - 16, width: 32, height: 32)
+        if useVirtualCursorByDefault {
+            _ = try ActionVisualChoreographer.shared.glideVirtualCursor(
+                to: startPoint,
+                targetRect: startHighlight,
+                targetLabel: "拖拽起点",
+                statusTitle: "✊ 拖拽操作",
+                statusSubtitle: "(\(Int(startPoint.x)),\(Int(startPoint.y))) → (\(Int(endPoint.x)),\(Int(endPoint.y)))",
+                windowID: startWin?.windowID,
+                pid: startWin?.pid,
+                windowBounds: startWin?.bounds
+            )
+            try ActionVisualChoreographer.shared.sleepWithKillSwitch(
+                ActionVisualChoreographer.shared.effectiveProfile.settleDuration(isBatchStep: ActionVisualChoreographer.shared.isBatchContext)
+            )
+            KillSwitchMonitor.shared.emitHUDEvent(
+                .virtualCursorPressState(point: startPoint, windowID: startWin?.windowID, pid: startWin?.pid, isPressed: true)
+            )
+            KillSwitchMonitor.shared.emitHUDEvent(.clickRipple(point: startPoint, button: .left, clickCount: 1))
+            try ActionVisualChoreographer.shared.sleepWithKillSwitch(
+                ActionVisualChoreographer.shared.effectiveProfile.prePressLeadDuration(isBatchStep: ActionVisualChoreographer.shared.isBatchContext)
+            )
+        } else {
+            KillSwitchMonitor.shared.emitHUDEvent(
+                .statusPill(
+                    title: "✊ 拖拽操作",
+                    subtitle: "(\(Int(startPoint.x)),\(Int(startPoint.y))) → (\(Int(endPoint.x)),\(Int(endPoint.y)))"
+                )
+            )
+            try moveSmoothly(to: startPoint, duration: 0.14, virtualCursor: false)
+            Thread.sleep(forTimeInterval: 0.05)
+            KillSwitchMonitor.shared.emitHUDEvent(.clickRipple(point: startPoint, button: .left, clickCount: 1))
+        }
 
-        // Background window title-bar drag fast-path: if dragging a background window's titlebar, move via kAXPositionAttribute!
-        if let rw = SyntheticFocusEnforcer.shared.resolveTargetWindow(at: startPoint, preferredPid: lastTargetPid),
+        // Background window title-bar drag fast-path: animate cursor + window position together!
+        if let rw = startWin,
            !SyntheticFocusEnforcer.shared.isWindowFrontmostOnScreen(windowID: rw.windowID, pid: rw.pid),
            startPoint.y >= rw.bounds.y && (startPoint.y - rw.bounds.y) <= 40.0 {
             let deltaX = endPoint.x - startPoint.x
             let deltaY = endPoint.y - startPoint.y
             let newOrigin = ScreenPoint(x: rw.bounds.x + deltaX, y: rw.bounds.y + deltaY)
-            if AXScanner.shared.moveWindowBackground(pid: rw.pid, windowID: rw.windowID, to: newOrigin) {
-                try moveSmoothly(to: endPoint, duration: duration)
+            if AXScanner.shared.moveWindowBackground(pid: rw.pid, windowID: rw.windowID, to: ScreenPoint(x: rw.bounds.x + deltaX * 0.08, y: rw.bounds.y + deltaY * 0.08)) {
+                let effDragDuration = max(0.22, duration)
+                let (c1, c2) = CubicBezierTrajectory.controlPoints(from: startPoint, to: endPoint, curvature: 0.04)
+                KillSwitchMonitor.shared.emitHUDEvent(
+                    .virtualCursorGlide(
+                        from: startPoint,
+                        to: endPoint,
+                        control1: c1,
+                        control2: c2,
+                        duration: effDragDuration,
+                        targetRect: ScreenRect(x: endPoint.x - 16, y: endPoint.y - 16, width: 32, height: 32),
+                        targetLabel: "拖拽终点",
+                        windowID: rw.windowID,
+                        pid: rw.pid
+                    )
+                )
+                let moveSteps = 12
+                let stepDt = effDragDuration / Double(moveSteps)
+                for step in 1...moveSteps {
+                    try KillSwitchMonitor.shared.verifySafeToProceed()
+                    let t = Double(step) / Double(moveSteps)
+                    let eased = 1.0 - pow(1.0 - t, 3.0)
+                    let curOrigin = ScreenPoint(x: rw.bounds.x + deltaX * eased, y: rw.bounds.y + deltaY * eased)
+                    _ = AXScanner.shared.moveWindowBackground(pid: rw.pid, windowID: rw.windowID, to: curOrigin)
+                    if step < moveSteps {
+                        Thread.sleep(forTimeInterval: stepDt)
+                    }
+                }
+                _ = AXScanner.shared.moveWindowBackground(pid: rw.pid, windowID: rw.windowID, to: newOrigin)
+                commitVirtualCursorLocation(endPoint)
+                KillSwitchMonitor.shared.emitHUDEvent(
+                    .virtualCursorPressState(point: endPoint, windowID: rw.windowID, pid: rw.pid, isPressed: false)
+                )
                 KillSwitchMonitor.shared.emitHUDEvent(.clickRipple(point: endPoint, button: .left, clickCount: 1))
+                KillSwitchMonitor.shared.emitHUDEvent(.targetHighlight(rect: nil, label: nil, locked: false, windowID: rw.windowID, pid: rw.pid))
                 let ms = Int(Date().timeIntervalSince(startTime) * 1000)
                 let desc = "(\(Int(startPoint.x)),\(Int(startPoint.y))) -> (\(Int(endPoint.x)),\(Int(endPoint.y)))"
                 return ActionOutcome(
@@ -596,10 +705,27 @@ public final class MouseController: @unchecked Sendable {
 
         let points = CubicBezierTrajectory.sample(from: startPoint, to: endPoint, steps: 20, curvature: 0.04)
         let stepInterval = max(0.006, duration / Double(points.count))
+        let (dc1, dc2) = CubicBezierTrajectory.controlPoints(from: startPoint, to: endPoint, curvature: 0.04)
+        if useVirtualCursorByDefault {
+            KillSwitchMonitor.shared.emitHUDEvent(
+                .virtualCursorGlide(
+                    from: startPoint,
+                    to: endPoint,
+                    control1: dc1,
+                    control2: dc2,
+                    duration: Double(points.count) * stepInterval,
+                    targetRect: ScreenRect(x: endPoint.x - 16, y: endPoint.y - 16, width: 32, height: 32),
+                    targetLabel: nil,
+                    windowID: startWin?.windowID ?? lastTargetWindowID,
+                    pid: startWin?.pid ?? lastTargetPid
+                )
+            )
+        }
 
         var prevPt = startPoint
         for pt in points {
             try KillSwitchMonitor.shared.verifySafeToProceed()
+            guard UserInputArbitrator.shared.canContinue(agentGeneration: actionGeneration) else { throw OCUError(code: .actionFailed, message: "User input took control during agent drag.", recoveryHint: "Retry after the user releases control.") }
             let dx = pt.x - prevPt.x
             let dy = pt.y - prevPt.y
             if let dragEvent = CGEvent(
@@ -615,9 +741,6 @@ public final class MouseController: @unchecked Sendable {
                 dragEvent.setDoubleValueField(.mouseEventDeltaY, value: dy)
                 dragEvent.post(tap: .cghidEventTap)
                 KillSwitchMonitor.shared.recordAgentMousePosition(pt)
-                KillSwitchMonitor.shared.emitHUDEvent(
-                    .virtualCursorMove(point: pt, windowID: lastTargetWindowID, pid: lastTargetPid, tiltAngle: 0.0, label: nil)
-                )
             }
             prevPt = pt
             Thread.sleep(forTimeInterval: stepInterval)
@@ -632,7 +755,14 @@ public final class MouseController: @unchecked Sendable {
             upEvent.setIntegerValueField(.mouseEventNumber, value: gestureEventNumber)
             upEvent.post(tap: .cghidEventTap)
         }
+        commitVirtualCursorLocation(endPoint)
+        if useVirtualCursorByDefault {
+            KillSwitchMonitor.shared.emitHUDEvent(
+                .virtualCursorPressState(point: endPoint, windowID: startWin?.windowID ?? lastTargetWindowID, pid: startWin?.pid ?? lastTargetPid, isPressed: false)
+            )
+        }
         KillSwitchMonitor.shared.emitHUDEvent(.clickRipple(point: endPoint, button: .left, clickCount: 1))
+        KillSwitchMonitor.shared.emitHUDEvent(.targetHighlight(rect: nil, label: nil, locked: false, windowID: startWin?.windowID ?? lastTargetWindowID, pid: startWin?.pid ?? lastTargetPid))
 
         let ms = Int(Date().timeIntervalSince(startTime) * 1000)
         let desc = "(\(Int(startPoint.x)),\(Int(startPoint.y))) -> (\(Int(endPoint.x)),\(Int(endPoint.y)))"
@@ -651,16 +781,21 @@ public final class MouseController: @unchecked Sendable {
         dy: Double,
         target: String? = nil,
         x: Double? = nil,
-        y: Double? = nil
+        y: Double? = nil,
+        to destination: String? = nil
     ) throws -> ActionOutcome {
         let startTime = Date()
+        let actionGeneration = UserInputArbitrator.shared.beginAgentAction()
         try KillSwitchMonitor.shared.verifySafeToProceed()
+        try RealtimeSafetyMonitor.shared.require("scroll", target: target ?? destination)
 
         var targetPoint: ScreenPoint? = nil
+        var targetElement: UIElementRef? = nil
         var preferredPid: Int32? = nil
         var preferredApp: String? = nil
         if let targetRef = target, !targetRef.isEmpty {
             let el = try ElementSnapshotStore.shared.resolveTarget(targetRef)
+            targetElement = el
             targetPoint = el.centerPoint
             preferredPid = el.pid
             preferredApp = el.appName
@@ -703,17 +838,84 @@ public final class MouseController: @unchecked Sendable {
         )
 
         if let wc = winContext {
-            saveTargetContext(pid: wc.pid, windowID: wc.windowID, bounds: wc.bounds, appName: wc.appName, cursorPoint: scrollPoint)
+            saveTargetContext(pid: wc.pid, windowID: wc.windowID, bounds: wc.bounds, appName: wc.appName)
+            KillSwitchMonitor.shared.emitHUDEvent(
+                .pipTargetWindow(pid: wc.pid, windowID: wc.windowID, appName: wc.appName, windowTitle: nil, windowBounds: wc.bounds)
+            )
         }
 
-        if let pt = targetPoint {
-            try moveSmoothly(to: pt, duration: 0.14, windowID: winContext?.windowID, pid: winContext?.pid)
+        let isBrowser = winContext.map { BrowserBridgeController.shared.isBrowserApp($0.appName, pid: $0.pid) } ?? false
+        let scrollTitle = isBrowser ? "🛞 滚动网页" : "🛞 滚动视图"
+        let scrollSub = destination.map { "to \($0)" } ?? "dx=\(Int(dx)), dy=\(Int(dy))"
+
+        if useVirtualCursorByDefault {
+            _ = try ActionVisualChoreographer.shared.glideVirtualCursor(
+                to: scrollPoint,
+                targetRect: targetElement?.frame,
+                targetLabel: targetElement?.label,
+                statusTitle: scrollTitle,
+                statusSubtitle: scrollSub,
+                windowID: winContext?.windowID,
+                pid: winContext?.pid,
+                windowBounds: winContext?.bounds
+            )
+            try ActionVisualChoreographer.shared.sleepWithKillSwitch(
+                ActionVisualChoreographer.shared.effectiveProfile.settleDuration(isBatchStep: ActionVisualChoreographer.shared.isBatchContext)
+            )
+        } else if let pt = targetPoint {
+            KillSwitchMonitor.shared.emitHUDEvent(.statusPill(title: scrollTitle, subtitle: scrollSub))
+            try moveSmoothly(to: pt, duration: 0.14, virtualCursor: false, windowID: winContext?.windowID, pid: winContext?.pid)
             Thread.sleep(forTimeInterval: 0.05)
+        } else {
+            KillSwitchMonitor.shared.emitHUDEvent(.statusPill(title: scrollTitle, subtitle: scrollSub))
         }
 
-        KillSwitchMonitor.shared.emitHUDEvent(
-            .statusPill(title: "🛞 滚动视图", subtitle: "dx=\(Int(dx)), dy=\(Int(dy))")
-        )
+        defer {
+            if targetElement != nil {
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) {
+                    KillSwitchMonitor.shared.emitHUDEvent(
+                        .targetHighlight(rect: nil, label: nil, locked: false, windowID: winContext?.windowID, pid: winContext?.pid)
+                    )
+                }
+            }
+        }
+
+        // Browsers: never rely on wheel events (they hit whichever window is under the cursor, e.g. a covered Chrome
+        // window silently ignores them). Use CDP wheel events, a DOM scroll, or keys posted straight to the process.
+        if let wc = winContext, isBrowser {
+            var mode = ""
+            var cdpDone = false
+            if CDPBridge.shared.isAvailable {
+                do {
+                    if let dest = destination?.lowercased() {
+                        _ = try CDPBridge.shared.evaluate("window.scrollTo(0, \(dest == "top" ? "0" : "document.documentElement.scrollHeight"))")
+                    } else {
+                        try CDPBridge.shared.scroll(deltaX: -dx, deltaY: -dy)
+                    }
+                    mode = "cdp"
+                    cdpDone = true
+                } catch {}
+            }
+            if !cdpDone, destination == nil,
+               BrowserBridgeController.shared.scrollAtScreenPoint(dx: dx, dy: dy, point: scrollPoint, windowBounds: wc.bounds, browser: wc.appName) {
+                mode = "dom-js"
+                cdpDone = true
+            }
+            if !cdpDone {
+                mode = KeyboardController.shared.scrollWithKeys(
+                    dx: dx, dy: dy, to: destination, pid: wc.pid, pageHeight: wc.bounds.height
+                ) + " (unverified: page must have focus, not a text field)"
+            }
+            let ms = Int(Date().timeIntervalSince(startTime) * 1000)
+            KillSwitchMonitor.shared.logAction("🛞 Browser scroll via \(mode)")
+            return ActionOutcome(
+                action: "scroll(browser)",
+                targetDescription: destination.map { "to \($0)" } ?? "dx=\(Int(dx)), dy=\(Int(dy))",
+                point: scrollPoint,
+                details: "mode=\(mode)",
+                elapsedMs: ms
+            )
+        }
 
         let steps = 8
         let stepDx = Int32((dx / Double(steps)).rounded())
@@ -732,6 +934,7 @@ public final class MouseController: @unchecked Sendable {
             }
             for stepIdx in 0..<steps {
                 try KillSwitchMonitor.shared.verifySafeToProceed()
+                guard UserInputArbitrator.shared.canContinue(agentGeneration: actionGeneration) else { throw OCUError(code: .actionFailed, message: "User input took control during agent scroll.", recoveryHint: "Retry after the user releases control.") }
                 let phase: Int64 = (stepIdx == 0) ? 1 : ((stepIdx == steps - 1) ? 4 : 2)
                 SyntheticFocusEnforcer.shared.postSynthesizedScrollEvent(
                     at: scrollPoint,

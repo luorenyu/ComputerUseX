@@ -7,6 +7,10 @@ public enum OCUErrorCode: String, Codable, Sendable {
     case appNotFound = "ERR_APP_NOT_FOUND"
     case userAborted = "ERR_USER_ABORTED"
     case humanTakeover = "ERR_HUMAN_TAKEOVER"
+    case confirmationRequired = "ERR_CONFIRMATION_REQUIRED"
+    case noFocusedField = "ERR_NO_FOCUSED_FIELD"
+    case actionNotDispatched = "ERR_ACTION_NOT_DISPATCHED"
+    case inputUnverified = "ERR_INPUT_UNVERIFIED"
     case blockedApp = "ERR_BLOCKED_SENSITIVE_APP"
     case invalidArguments = "ERR_INVALID_ARGUMENTS"
     case captureFailed = "ERR_SCREEN_CAPTURE_FAILED"
@@ -85,6 +89,30 @@ public enum HUDAnimationEvent: Codable, Equatable, Sendable {
     case clickRipple(point: ScreenPoint, button: MouseButton, clickCount: Int)
     case virtualCursorMove(point: ScreenPoint, windowID: UInt32?, pid: Int32?, tiltAngle: Double, label: String?)
     case virtualCursorPress(point: ScreenPoint, windowID: UInt32?, isPressed: Bool)
+    case virtualCursorGlide(
+        from: ScreenPoint,
+        to: ScreenPoint,
+        control1: ScreenPoint,
+        control2: ScreenPoint,
+        duration: Double,
+        targetRect: ScreenRect?,
+        targetLabel: String?,
+        windowID: UInt32?,
+        pid: Int32?
+    )
+    case virtualCursorPressState(
+        point: ScreenPoint,
+        windowID: UInt32?,
+        pid: Int32?,
+        isPressed: Bool
+    )
+    case targetHighlight(
+        rect: ScreenRect?,
+        label: String?,
+        locked: Bool,
+        windowID: UInt32?,
+        pid: Int32?
+    )
     case virtualCursorHide
     case pipTargetWindow(pid: Int32, windowID: UInt32, appName: String, windowTitle: String?, windowBounds: ScreenRect)
     case operatorStatus(agentName: String, modelName: String, currentAction: String, actionCount: Int, totalTokens: Int, costUSD: Double)
@@ -148,6 +176,12 @@ public struct IPCRequest: Codable, Sendable {
     public var compact: Bool?
     public var windowOnly: Bool?
     public var dedupImage: Bool?
+    /// Browser snapshots read the DOM instead of screenshot + OCR when true (default). `false` forces AX + OCR.
+    public var dom: Bool?
+    /// Acknowledges a destructive click (labels such as Delete / Transfer / 删除) after the user approved it.
+    public var confirm: Bool?
+    /// Types even when no editable focused field can be detected.
+    public var force: Bool?
     public var virtualCursor: Bool?
     public var timeout: Double?
     public var outputPath: String?
@@ -187,6 +221,9 @@ public struct IPCRequest: Codable, Sendable {
         compact: Bool? = nil,
         windowOnly: Bool? = nil,
         dedupImage: Bool? = nil,
+        dom: Bool? = nil,
+        confirm: Bool? = nil,
+        force: Bool? = nil,
         virtualCursor: Bool? = nil,
         timeout: Double? = nil,
         outputPath: String? = nil,
@@ -225,6 +262,9 @@ public struct IPCRequest: Codable, Sendable {
         self.compact = compact
         self.windowOnly = windowOnly
         self.dedupImage = dedupImage
+        self.dom = dom
+        self.confirm = confirm
+        self.force = force
         self.virtualCursor = virtualCursor
         self.timeout = timeout
         self.outputPath = outputPath
@@ -246,6 +286,8 @@ public struct IPCResponse: Codable, Sendable {
     public var bill: UsageSessionBill?
     public var bills: [UsageSessionBill]?
     public var browserTabs: [BrowserTabInfo]?
+    public var insights: UIOptimizationReport?
+    public var streaming: StreamingSessionStatus?
     public var error: OCUError?
 
     public init(
@@ -259,6 +301,8 @@ public struct IPCResponse: Codable, Sendable {
         bill: UsageSessionBill? = nil,
         bills: [UsageSessionBill]? = nil,
         browserTabs: [BrowserTabInfo]? = nil,
+        insights: UIOptimizationReport? = nil,
+        streaming: StreamingSessionStatus? = nil,
         error: OCUError? = nil
     ) {
         self.id = id
@@ -271,6 +315,8 @@ public struct IPCResponse: Codable, Sendable {
         self.bill = bill
         self.bills = bills
         self.browserTabs = browserTabs
+        self.insights = insights
+        self.streaming = streaming
         self.error = error
     }
 }

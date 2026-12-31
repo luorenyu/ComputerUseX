@@ -27,7 +27,7 @@ Always follow the **Snapshot (`@e1`) -> Action -> Verify -> Finish Bill** loop, 
    cux type @e5 "ComputerUseX 桌面自动化" --clear --submit
 
    # Execute multiple steps in one batch:
-   cux batch "click @e3" "type '文件传输助手' --submit" "wait --timeout 0.8" "snapshot --app WeChat --compact"
+   cux batch "click @e3" "snapshot --app com.tencent.xinWeChat --compact"
    ```
 3. **Finalize Task & Close Preview Window (`cux bill --finish`)**:
    When the user's task is complete, ALWAYS run:
@@ -36,6 +36,15 @@ Always follow the **Snapshot (`@e1`) -> Action -> Verify -> Finish Bill** loop, 
    ```
    This closes the bottom-right Mini PiP preview window and records the complete session bill (showing Total Task Duration + ComputerUse Tool Execution Duration, Token usage, and USD/CNY cost).
 
-## Safety Guardrails
+## Safety & Zero-Focus Guardrails
+- **Never Steal Foreground Focus**: NEVER run bare `open <folder>`, `open -R <file>`, `open -a Finder`, or `osascript -e 'tell application ... to activate'` in shell while the user is working — macOS Finder ignores `-g` on folder paths and pulls Finder in front of the user's active window.
+- **Headless Icon/Bundle Inspection First**: When checking `.app` icons, custom `Icon\r` resources, `.icns`, or `Info.plist`, prefer headless CLI (`sips`, `plutil`, `mdls`, `qlmanage -t`) over opening GUI folder windows. If a Finder window is truly required, use `cux apps --app Finder --path "<folder>"` (or MCP `cux_apps(app: "Finder", path: "<folder>")`) so ComputerUseX keeps Finder tucked behind the user's foreground window.
 - **Kill Switch (`Option + Escape`)**: Immediately aborts any running agent action. Reset with `cux reset`.
 - **Human Takeover Detection**: If the user physically moves the mouse while the agent is moving the pointer, `cux` yields control immediately with `ERR_HUMAN_TAKEOVER`.
+
+## Search WeChat Contacts Without Sending
+
+1. Snapshot `com.tencent.xinWeChat` (not the English display name, which can match a helper process). Use the main chat window's ID if there are multiple windows. `query` only filters observed UI; it does not search contacts.
+2. Locate the **top-left search input**, not the right-hand message box. If there is a native AX input ref, run `cux type @eN "Bart" --clear --require-focus` (MCP: `target`, `text`, `clear: true`, `require_focus: true`). This requires verified focus and reads the exact value back. Do not use bare `type`, `--force`, `--submit`, or a separate Return to search.
+3. Take another snapshot of the same window; verify the keyword in the search field and inspect the results list for the matching contact. Retry observation briefly if the list is loading. Do not conclude “not found” without observing a loaded result state. A hit in a conversation or message preview is not a contact result.
+4. If the field is OCR-only or the tool reports `ERR_ACTION_NOT_DISPATCHED`, `ERR_NO_FOCUSED_FIELD`, or `ERR_INPUT_UNVERIFIED`, stop typing. Do not switch Spaces yourself. Ask the user to open the search box and enter the keyword manually, then verify the results in a fresh snapshot.
