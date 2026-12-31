@@ -702,35 +702,37 @@ struct OCUCLI {
           doctor                              Run full diagnostic check on permissions, OCR, and MCP readiness
           apps [--focus <app>] [--launch <app>] [--resize x,y,w,h]
                                               List running GUI apps & windows, or focus/launch/resize an app
-          snapshot [--app <name>] [--window-id <id>] [--window-title <str>] [--focus] [--compact] [--som]
-                                              Scan UI via AX Tree + Apple Vision OCR and assign @e1..@eN refs
+          snapshot [--app <name>] [--window-id <id>] [--window-title <str>] [--focus] [--compact] [--som] [--diff | --since <latest|id>]
+                                              Scan UI via AX Tree + Vision OCR (assigns monotonic sN IDs & @e1..@eN refs; --since returns incremental diff)
           query [<text>] [--app <name>] [--role <role>] [--window-title <str>] [--compact]
                                               Targeted fast lookup for matching UI elements without full dump
-          click <@eX|label|X Y> [--dx <num>] [--dy <num>] [--right] [--double] [--ax-native] [--confirm]
-          click --x <num> --y <num>           Smoothly move cursor with HUD ripple and click target
-          move <@eX> [--dx <num>] [--dy <num>] | --x <num> --y <num>
+          click <sN:@eX|@eX|label|X Y> [--snapshot-id <id>] [--nav-epoch <N>] [--dx <num>] [--dy <num>] [--right] [--double] [--ax-native] [--confirm] [--focus]
+          click --x <num> --y <num>           Smoothly move cursor with HUD ripple and click target (refuses occluded/off-Space without --focus)
+          move <sN:@eX|@eX> [--snapshot-id <id>] [--dx <num>] [--dy <num>] | --x <num> --y <num> [--focus]
                                               Glide cursor along a cubic Bézier curve to target
-          type [<@eX>] [--dx <num>] [--dy <num>] [--x <num> --y <num>] <text> [--clear] [--submit]
+          type [<sN:@eX|@eX>] [--snapshot-id <id>] [--nav-epoch <N>] [--dx <num>] [--dy <num>] [--x <num> --y <num>] <text> [--clear] [--submit] [--focus]
                                                Focus optional @eX (or offset/coords) and type text safely
-          type <@eX> <text> --clear --require-focus
+          type <sN:@eX|@eX> <text> --clear --require-focus
                                                Verify native field focus and value without submitting
-          upload-file <path> [--app <name>]   Select and submit a file path in a macOS Open/Save File Dialog
-          secondary-action <@eX> [--action <AXShowMenu|AXIncrement|AXDecrement>]
+          upload-file <path> [--app <name>] [--focus]
+                                              Select and submit a file path in NSOpenPanel (requires --focus)
+          secondary-action <sN:@eX|@eX> [--snapshot-id <id>] [--action <AXShowMenu|AXIncrement|AXDecrement>]
                                               Invoke native AX secondary actions on an element
-          browser <tabs|navigate|eval|click|dom|debug|status> [arg] [--app <browser>]
-                                              Background browser bridge: CDP (after `browser debug`) with AppleScript fallback.
-                                              `dom` = text snapshot; `click dN` clicks by DOM ref. `snapshot --app Chrome` is DOM-first (--no-dom to force AX+OCR)
+          browser <tabs|navigate|eval|click|dom|debug|status|grant|revoke|auth-status> [arg] [--app <browser>] [--ttl <30m>] [--nav-epoch <N>] [--require-cdp]
+                                              Background browser bridge: Chromium 144+ DevToolsActivePort + legacy 9222 CDP + AppleScript fallback.
+                                              Requires TTL grant ('browser grant --ttl 30m') when CDP endpoint is active; nav_epoch guards against navigation races.
           sandbox <status|park|restore> [<app>]
                                               Park/restore background windows in Ghost Space sandbox
           bill [--finish] [--show]            View or finalize current session bill (Agent, Model, Time, Tokens, $ USD)
           bills [--limit <N>]                 List historical ComputerUse usage bills
           allow-app <app> / block-app <app>   Manage per-app security allowlist & blocklist
-          batch "<cmd1>" "<cmd2>" [...]       Execute multiple actions sequentially in one atomic round-trip
-          press <shortcut>                    Press key or combo (e.g. 'enter', 'cmd+c', 'cmd+shift+p')
-          scroll --dy <pixels> [--dx <pixels>] [--target <@eX>]
-                                              Smooth pixel scrolling
-          drag --from <@e1|x,y> --to <@e2|x,y>
-                                              Smoothly drag between two elements or points (with AX window move)
+          batch "<cmd1>" "<cmd2>" [...] [--focus] [--confirm] [--snapshot-id <id>] [--stop-on-noop] [--max-steps <N>] [--no-trailing-diff]
+                                              Preflight-validated batch with mid-batch circuit breaker and single trailing incremental diff
+          press <shortcut> [--focus]          Press key or combo (focus-stealing combos like cmd+l / cmd+shift+g refused without --focus)
+          scroll --dy <pixels> [--dx <pixels>] [--target <sN:@eX|@eX>] [--snapshot-id <id>] [--focus]
+                                              Smooth pixel scrolling (refuses occluded/off-Space without --focus)
+          drag --from <sN:@e1|@e1|x,y> --to <sN:@e2|@e2|x,y> [--snapshot-id <id>] [--focus]
+                                              Drag between two elements/points (AX titlebar move in background; non-titlebar requires --focus)
           wait [--text <query>] [--timeout <sec>]
                                               Wait for text to appear on screen or pause for N seconds
           install-mcp [all|claude|codex|gemini|cursor|windsurf|openclaw|opencode|pi|minimax|harness]

@@ -4,6 +4,22 @@ All notable changes to **ComputerUseX (`cux`)** are documented in this file.
 
 ## [Unreleased]
 
+### 🛡️ Production Hardening (4 Core Upgrades)
+- **Background-First + Refuse-Rather-Than-Steal Guardrails (`BackgroundGuard`)**:
+  - Default action paths (`click`, `type`, `scroll`, `drag`, `press`, `upload_file`, `move`) stay background-first and return structured snake_case refusal codes (`background_unavailable`, `target_occluded`, `window_scope_unproven`, `focus_required`, `confirmation_required`) with actionable suggestions instead of clicking through foreground windows, moving the physical mouse, or sending focus-stealing shortcuts (`cmd+l`, `cmd+shift+g`, `cmd+tab`, etc.) when `focus: true` is omitted.
+- **Versioned Snapshots + Incremental Diff + 5-State Verification (`ElementSnapshotStore`, `PostActionVerifier`)**:
+  - Monotonic `snapshot_id` (`s1`, `s2`, ...) persisted in `snapshot_history.json` (last 20 snapshots). Supports `s<id>:@e<N>` and explicit `snapshot_id` validation (rejecting stale/superseded/expired/window-mismatched refs with `stale_snapshot`) while keeping bare `@eN` backward compatible.
+  - `cux snapshot --since latest|<snapshot_id>` (MCP `since`) returns compact incremental element deltas (`+`/`-`/`~`) and modal/alert detection.
+  - Mutating actions attach `verification_status` (`verified` / `delivered` / `refused` / `unverifiable` / `suspected_noop`) via lightweight AX/window probes without per-step Vision OCR.
+- **Chromium 144+ `DevToolsActivePort` + TTL Debug Grants + `nav_epoch` (`CDPBridge`, `BrowserDebugGrantManager`, `BrowserNavigationEpochTracker`)**:
+  - Auto-discovers `DevToolsActivePort` across Chrome/Edge/Arc/Brave/Chromium user data directories (flattened browser-level WebSocket sessions) with legacy port `9222` CDP and AppleScript (incl. Safari) fallback.
+  - Explicit time-bounded debug grants (`cux browser grant --ttl 30m`, `revoke`, `auth-status`; MCP `grant`/`revoke`/`auth_status`, `ttl_seconds`) refusing unauthorized/expired CDP attaches with `browser_auth_required` / `browser_grant_expired`.
+  - Per-tab/target `nav_epoch` returned on reads/snapshots and verified before browser actions (`nav_epoch_mismatch` on mid-action navigation).
+- **Hardened `cux_batch` (`BatchExecutionEngine`)**:
+  - Whole-batch preflight validation (schema, command allowlist, `max_steps` cap, ref/snapshot freshness, `confirm` gate, focus-stealing shortcuts) with zero side effects on failure.
+  - Mid-batch circuit breaker halting immediately on step failure, structured refusal, unexpected modal/sheet/alert/window switch, or configurable `stop_on_noop`.
+  - Single trailing incremental snapshot diff receipt relative to pre-batch baseline on both normal completion and mid-batch halt (`trailing_diff`, default `true`).
+
 ### ✨ Added
 - **Chrome DevTools Protocol (CDP) browser transport** (`CDPBridge`, zero dependencies via `URLSessionWebSocketTask`): tabs, navigate, JS eval and trusted mouse clicks go through CDP when Chrome is reachable on `CUX_CDP_PORT` (default `9222`), falling back to AppleScript otherwise. `cux browser debug` launches Chrome with `--remote-debugging-port` and a dedicated profile; `cux browser status` reports the active transport.
 - **DOM-first browser snapshots**: `cux snapshot --app "Google Chrome"` now reads the page DOM (no screenshot, no OCR) and returns `@eN|dom|role|x,y|label` elements backed by stable `data-cux-ref` ids. Clicking a DOM element uses the page directly (CDP mouse event or JS click) and reports `ERR_ELEMENT_STALE` if the page changed. Use `--no-dom` / `dom:false` (or `--som`) for the AX + OCR path.

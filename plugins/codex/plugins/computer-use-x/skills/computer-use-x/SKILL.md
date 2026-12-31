@@ -34,6 +34,12 @@ You can call the **`cux_*` MCP tools** (`cux_snapshot`, `cux_click`, `cux_type`,
     cux bill --finish --agent "Codex"
     ```
 
+## Hardening Guardrails
+- Background-first actions return structured `refusal_code` (`background_unavailable`, `target_occluded`, `window_scope_unproven`, `focus_required`, `stale_snapshot`, `confirmation_required`, `browser_auth_required`, `browser_grant_expired`, `nav_epoch_mismatch`, `batch_preflight_failed`, `batch_circuit_broken`) unless `focus: true` / `--focus` is explicitly requested.
+- Prefer versioned refs (`s<id>:@e<N>`), incremental diffs (`--since latest`), and check `verification_status` (`verified`, `delivered`, `refused`, `unverifiable`, `suspected_noop`).
+- Chromium 144+ `DevToolsActivePort` / legacy CDP requires `cux browser grant --ttl 30m` (revoke with `cux browser revoke`); carry `nav_epoch` on browser actions.
+- `cux_batch` preflights every step before side effects, circuit-breaks on failure/refusal/modal/window switch/`stop_on_noop`, and appends a single trailing incremental diff.
+
 ## WeChat Contact Search
 
 Snapshot the main window of `com.tencent.xinWeChat` and identify the **top-left search field** by position and native AX role. With a fresh AX ref, use `cux type @eN "Bart" --clear --require-focus` (MCP: `clear: true`, `require_focus: true`). Do not use targetless input, `--force`, `--submit`, or Return. Verify the keyword in that field and inspect the loaded results list in a fresh snapshot of the same window. `query` only filters what is visible; an initial zero match is not a contact search. For OCR-only inputs or an unverified action, ask the user to open and fill search manually; do not switch desktops or type into the composer.

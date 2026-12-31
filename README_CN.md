@@ -52,11 +52,25 @@ cux dashboard
 `cux` 会提取目标应用窗口中的可交互控件，并分配确定性的引用标号（`@e1`, `@e2`, ...）。当遇到微信、Electron 或自绘 Canvas 等无障碍节点缺失的界面时，会自动调用 Apple `Vision` 框架（`zh-Hans` + `en-US`）进行端侧 OCR 兜底，并通过 IoU 重叠度去重与 AX 节点合并。
 
 ```bash
-# 获取目标应用的精简快照（仅保留核心可交互元素，节省上下文 Token）
-cux snapshot --app "WeChat" --compact
+# 获取目标应用的精简快照（分配单调递增的 s1、s2... 快照 ID）
+cux snapshot --app "Notes" --compact
 
-# 增量模式：仅返回相比上一次快照新增、移除或数值发生变化的节点
-cux snapshot --app "WeChat" --diff
+# 增量模式：仅返回相比上一次或指定快照新增、移除或变化的节点
+cux snapshot --app "Notes" --since latest
+cux snapshot --app "Notes" --since s1
+
+# 使用带版本号的元素引用（s<id>:@e<N>），防止 stale_snapshot 误操作
+cux click s1:@e3 --snapshot-id s1
+cux press cmd+l --focus              # 抢焦点快捷键默认拒绝，需显式 --focus
+
+# Chromium 144+ 原生远程调试 TTL 授权与 nav_epoch 竞态守卫
+cux browser grant --ttl 30m
+cux browser auth-status
+cux browser eval "document.title" --nav-epoch 1 --require-cdp
+cux browser revoke
+
+# 批量预检 + 中途熔断 + 尾部单次增量 Diff 回执
+cux batch "click s1:@e3" "type s1:@e5 '你好' --clear" --stop-on-noop
 
 # 生成带 @eX 编号框标注的 Set-of-Marks (SoM) 截图，供多模态模型视觉校验
 cux snapshot --app "Safari" --som /tmp/safari_som.png

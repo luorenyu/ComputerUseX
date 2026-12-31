@@ -52,11 +52,25 @@ Enable **Accessibility** and **Screen Recording** permissions in the Control Cen
 `cux` extracts interactive elements from any running application and assigns deterministic references (`@e1`, `@e2`, ...). If an app uses custom rendering (Electron, WeChat, canvas views) where `AXUIElement` nodes are missing, `cux` automatically falls back to Apple `Vision` OCR (`zh-Hans` + `en-US`) and merges results via IoU deduplication.
 
 ```bash
-# Capture compact snapshot of a target app (top salient interactive elements)
-cux snapshot --app "WeChat" --compact
+# Capture compact snapshot (assigns monotonic s1, s2, ... snapshot IDs)
+cux snapshot --app "Notes" --compact
 
-# Capture only incremental changes since the last snapshot
-cux snapshot --app "WeChat" --diff
+# Capture only incremental changes since the previous or specified snapshot
+cux snapshot --app "Notes" --since latest
+cux snapshot --app "Notes" --since s1
+
+# Act using versioned element refs (s<id>:@e<N>) to prevent stale_snapshot races
+cux click s1:@e3 --snapshot-id s1
+cux press cmd+l --focus              # Focus-stealing shortcuts refused unless --focus is passed
+
+# Chromium 144+ DevToolsActivePort TTL debug authorization & nav_epoch guard
+cux browser grant --ttl 30m
+cux browser auth-status
+cux browser eval "document.title" --nav-epoch 1 --require-cdp
+cux browser revoke
+
+# Preflight-validated batch with circuit breaker and single trailing incremental diff
+cux batch "click s1:@e3" "type s1:@e5 'Hello' --clear" --stop-on-noop
 
 # Generate a Set-of-Marks (SoM) annotated screenshot with @eX bounding boxes
 cux snapshot --app "Safari" --som /tmp/safari_som.png
