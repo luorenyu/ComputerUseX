@@ -140,7 +140,8 @@ public final class KeyboardController: @unchecked Sendable {
         force: Bool = false,
         requireFocus: Bool = false,
         focus: Bool = false,
-        expectedSnapshotId: String? = nil
+        expectedSnapshotId: String? = nil,
+        expectedNavEpoch: Int? = nil
     ) throws -> ActionOutcome {
         let startTime = Date()
         let isVirtual = virtualCursor ?? MouseController.shared.useVirtualCursorByDefault
@@ -222,7 +223,12 @@ public final class KeyboardController: @unchecked Sendable {
                         virtualCursor: isVirtual
                     ) {
                         try BrowserBridgeController.shared.typeIntoDOMRef(
-                            domRef, text: text, clearFirst: clearFirst, submit: submit, browser: domEl.appName
+                            domRef,
+                            text: text,
+                            clearFirst: clearFirst,
+                            submit: submit,
+                            browser: domEl.appName,
+                            expectedNavEpoch: expectedNavEpoch ?? resolvedDOM.snapshot.navEpoch
                         )
                     }
                     return ActionOutcome(

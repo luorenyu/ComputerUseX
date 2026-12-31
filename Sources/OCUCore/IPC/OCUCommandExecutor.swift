@@ -472,7 +472,8 @@ public final class OCUCommandExecutor: @unchecked Sendable {
             virtualCursor: request.virtualCursor,
             confirm: request.confirm ?? false,
             focus: request.focus ?? false,
-            expectedSnapshotId: request.snapshotId
+            expectedSnapshotId: request.snapshotId,
+            expectedNavEpoch: request.expectedNavEpoch
         )
         capturePostActionDiff(telemetry: &telemetry, appendZeroDelta: true, outcome: &outcome)
         let postProbe = PostActionVerifier.captureLightweightProbe(
@@ -585,7 +586,8 @@ public final class OCUCommandExecutor: @unchecked Sendable {
             force: request.force ?? false,
             requireFocus: request.command == "type_verified",
             focus: request.focus ?? false,
-            expectedSnapshotId: request.snapshotId
+            expectedSnapshotId: request.snapshotId,
+            expectedNavEpoch: request.expectedNavEpoch
         )
         capturePostActionDiff(telemetry: &telemetry, outcome: &outcome)
         if outcome.verificationStatus == nil {
@@ -944,7 +946,10 @@ public final class OCUCommandExecutor: @unchecked Sendable {
         let subAction = (request.role ?? "tabs").lowercased()
         switch subAction {
         case "tabs", "list":
-            var tabs = try BrowserBridgeController.shared.listTabs(browser: request.app)
+            var tabs = try BrowserBridgeController.shared.listTabs(
+                browser: request.app,
+                requireCDP: request.requireCDP ?? false
+            )
             var truncatedNote = ""
             if let f = request.windowTitle, !f.isEmpty {
                 tabs = tabs.filter { $0.title.localizedCaseInsensitiveContains(f) || $0.url.localizedCaseInsensitiveContains(f) }
@@ -953,42 +958,111 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                 tabs = Array(tabs.prefix(40))
             }
             let summaryLines = tabs.map { t in
-                "\(t.isActive ? "★" : " ") [Win \(t.windowIndex) Tab \(t.tabIndex)] \(t.title.prefix(80)) — \(t.url.prefix(120))"
+                let ep = t.navEpoch.map { " [epoch:\($0)]" } ?? ""
+                return "\(t.isActive ? "★" : " ") [Win \(t.windowIndex) Tab \(t.tabIndex)]\(ep) \(t.title.prefix(80)) — \(t.url.prefix(120))"
             } + (truncatedNote.isEmpty ? [] : [truncatedNote])
             let out = ActionOutcome(
                 action: "browser_tabs",
                 targetDescription: "\(tabs.count) open tab(s) in \(BrowserBridgeController.shared.resolveBrowserAppName(preferred: request.app))",
                 details: summaryLines.joined(separator: "\n"),
-                elapsedMs: 15
+                elapsedMs: 15,
+                navEpoch: tabs.first(where: \.isActive)?.navEpoch ?? tabs.first?.navEpoch
             )
-            return IPCResponse(id: request.id, ok: true, outcome: out, browserTabs: tabs)
+            return IPCResponse(
+                id: request.id,
+                ok: true,
+                outcome: out,
+                browserTabs: tabs,
+                navEpoch: out.navEpoch
+            )
         case "navigate", "open":
             guard let url = request.text ?? request.target, !url.isEmpty else {
                 throw OCUError(code: .invalidArguments, message: "browser navigate requires a URL.", recoveryHint: "Pass --url https://example.com")
             }
-            let out = try BrowserBridgeController.shared.navigateURL(url, browser: request.app, newTab: request.launch ?? true)
-            return IPCResponse(id: request.id, ok: true, outcome: out)
+            let out = try BrowserBridgeController.shared.navigateURL(
+                url,
+                browser: request.app,
+                newTab: request.launch ?? true,
+                expectedNavEpoch: request.expectedNavEpoch,
+                requireCDP: request.requireCDP ?? false
+            )
+            return IPCResponse(id: request.id, ok: true, outcome: out, navEpoch: out.navEpoch)
         case "eval", "js":
             guard let js = request.text ?? request.target, !js.isEmpty else {
                 throw OCUError(code: .invalidArguments, message: "browser eval requires JavaScript code.", recoveryHint: "Pass --eval 'document.title'")
             }
-            let out = try BrowserBridgeController.shared.evaluateJavaScript(js, browser: request.app, tabFilter: request.windowTitle)
-            return IPCResponse(id: request.id, ok: true, outcome: out)
+            let out = try BrowserBridgeController.shared.evaluateJavaScript(
+                js,
+                browser: request.app,
+                tabFilter: request.windowTitle,
+                expectedNavEpoch: request.expectedNavEpoch,
+                requireCDP: request.requireCDP ?? false
+            )
+            return IPCResponse(id: request.id, ok: true, outcome: out, navEpoch: out.navEpoch)
         case "click":
             guard let sel = request.target ?? request.text, !sel.isEmpty else {
                 throw OCUError(code: .invalidArguments, message: "browser click requires a CSS selector or text.", recoveryHint: "Pass --selector 'button.submit'")
             }
-            let out = try BrowserBridgeController.shared.clickDOMSelector(sel, browser: request.app, tabFilter: request.windowTitle)
-            return IPCResponse(id: request.id, ok: true, outcome: out)
+            let out = try BrowserBridgeController.shared.clickDOMSelector(
+                sel,
+                browser: request.app,
+                tabFilter: request.windowTitle,
+                expectedNavEpoch: request.expectedNavEpoch,
+                requireCDP: request.requireCDP ?? false
+            )
+            return IPCResponse(id: request.id, ok: true, outcome: out, navEpoch: out.navEpoch)
         case "debug", "launch-debug":
             let out = try BrowserBridgeController.shared.launchDebugBrowser(browser: request.app)
             return IPCResponse(id: request.id, ok: true, outcome: out)
+        case "grant":
+            let ttl = request.ttlSeconds ?? (request.text.flatMap { BrowserDebugGrantManager.parseTTLSeconds($0) }) ?? BrowserDebugGrantManager.defaultTTLSeconds
+            let browsers = request.app.map { [$0] }
+            let grant = CDPBridge.shared.grantManager.grant(
+                ttlSeconds: ttl,
+                browsers: browsers,
+                grantedBy: request.agentName ?? "cli/mcp"
+            )
+            let out = ActionOutcome(
+                action: "browser_grant",
+                targetDescription: "Granted browser debug access (\(ttl)s)",
+                details: grant.message,
+                elapsedMs: 1
+            )
+            return IPCResponse(id: request.id, ok: true, outcome: out, browserGrant: grant)
+        case "revoke":
+            let grant = CDPBridge.shared.grantManager.revoke()
+            let out = ActionOutcome(
+                action: "browser_revoke",
+                targetDescription: "Revoked browser debug access",
+                details: grant.message,
+                elapsedMs: 1
+            )
+            return IPCResponse(id: request.id, ok: true, outcome: out, browserGrant: grant)
+        case "auth_status", "auth-status", "grant_status", "grant-status":
+            let grant = CDPBridge.shared.grantManager.status(forBrowser: request.app)
+            let out = ActionOutcome(
+                action: "browser_auth_status",
+                targetDescription: "grant=\(grant.state.rawValue)",
+                details: grant.message,
+                elapsedMs: 1
+            )
+            return IPCResponse(id: request.id, ok: true, outcome: out, browserGrant: grant)
         case "status":
-            let out = ActionOutcome(action: "browser_status", targetDescription: "transport", details: BrowserBridgeController.shared.transportStatus(), elapsedMs: 0)
-            return IPCResponse(id: request.id, ok: true, outcome: out)
+            let grant = CDPBridge.shared.grantManager.status(forBrowser: request.app)
+            let out = ActionOutcome(
+                action: "browser_status",
+                targetDescription: "transport",
+                details: BrowserBridgeController.shared.transportStatus(browser: request.app),
+                elapsedMs: 0
+            )
+            return IPCResponse(id: request.id, ok: true, outcome: out, browserGrant: grant)
         case "dom", "snapshot":
-            let out = try BrowserBridgeController.shared.extractDOMSummary(browser: request.app, tabFilter: request.windowTitle)
-            return IPCResponse(id: request.id, ok: true, outcome: out)
+            let out = try BrowserBridgeController.shared.extractDOMSummary(
+                browser: request.app,
+                tabFilter: request.windowTitle,
+                requireCDP: request.requireCDP ?? false
+            )
+            return IPCResponse(id: request.id, ok: true, outcome: out, navEpoch: out.navEpoch)
         default:
             let tabs = try BrowserBridgeController.shared.listTabs(browser: request.app)
             return IPCResponse(id: request.id, ok: true, browserTabs: tabs)

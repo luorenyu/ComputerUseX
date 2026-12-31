@@ -297,7 +297,8 @@ public final class MouseController: @unchecked Sendable {
         virtualCursor: Bool? = nil,
         confirm: Bool = false,
         focus: Bool = false,
-        expectedSnapshotId: String? = nil
+        expectedSnapshotId: String? = nil,
+        expectedNavEpoch: Int? = nil
     ) throws -> ActionOutcome {
         let startTime = Date()
         let actionGeneration = UserInputArbitrator.shared.beginAgentAction()
@@ -311,6 +312,7 @@ public final class MouseController: @unchecked Sendable {
 
         var resolvedElement: UIElementRef? = nil
         var resolvedSnapshotId: String? = expectedSnapshotId
+        var resolvedNavEpoch: Int? = expectedNavEpoch
         var targetPoint: ScreenPoint
         let targetDesc: String
         let offsetX = dx ?? 0
@@ -324,6 +326,7 @@ public final class MouseController: @unchecked Sendable {
             )
             let el = resolved.element
             resolvedSnapshotId = resolved.snapshot.snapshotId
+            if resolvedNavEpoch == nil { resolvedNavEpoch = resolved.snapshot.navEpoch }
             try KillSwitchMonitor.shared.verifyAppAllowed(el.appName)
             if !confirm, Self.destructiveGuardEnabled, Self.isDestructiveLabel(el.label) {
                 let refusal = RefusalDetails(
@@ -362,11 +365,16 @@ public final class MouseController: @unchecked Sendable {
            clickCount == 1,
            !hasOffset {
             do {
-                let prepared = try BrowserBridgeController.shared.prepareDOMRefForClick(domRef, browser: el.appName, tabFilter: nil)
+                let prepared = try BrowserBridgeController.shared.prepareDOMRefForClick(
+                    domRef,
+                    browser: el.appName,
+                    tabFilter: nil,
+                    expectedNavEpoch: resolvedNavEpoch
+                )
                 preparedDOMTarget = prepared
                 targetPoint = prepared.screenRect.center
                 highlightRect = prepared.screenRect
-            } catch let err as OCUError where err.code == .elementStale {
+            } catch let err as OCUError where err.code == .elementStale || err.code == .navEpochMismatch || err.code == .browserAuthRequired || err.code == .browserGrantExpired {
                 throw err
             } catch {
                 // Transport unavailable: continue with snapshot coordinates below.

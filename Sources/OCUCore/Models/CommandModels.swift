@@ -472,6 +472,8 @@ public struct IPCResponse: Codable, Sendable {
     public var bill: UsageSessionBill?
     public var bills: [UsageSessionBill]?
     public var browserTabs: [BrowserTabInfo]?
+    public var browserGrant: BrowserDebugGrantStatus?
+    public var navEpoch: Int?
     public var insights: UIOptimizationReport?
     public var streaming: StreamingSessionStatus?
     public var refusal: RefusalDetails?
@@ -489,6 +491,8 @@ public struct IPCResponse: Codable, Sendable {
         bill: UsageSessionBill? = nil,
         bills: [UsageSessionBill]? = nil,
         browserTabs: [BrowserTabInfo]? = nil,
+        browserGrant: BrowserDebugGrantStatus? = nil,
+        navEpoch: Int? = nil,
         insights: UIOptimizationReport? = nil,
         streaming: StreamingSessionStatus? = nil,
         refusal: RefusalDetails? = nil,
@@ -505,6 +509,8 @@ public struct IPCResponse: Codable, Sendable {
         self.bill = bill
         self.bills = bills
         self.browserTabs = browserTabs
+        self.browserGrant = browserGrant
+        self.navEpoch = navEpoch
         self.insights = insights
         self.streaming = streaming
         self.refusal = refusal ?? error?.refusal

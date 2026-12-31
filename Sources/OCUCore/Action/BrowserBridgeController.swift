@@ -10,6 +10,17 @@ public struct BrowserTabInfo: Codable, Equatable, Sendable {
     public var title: String
     public var url: String
     public var isActive: Bool
+    public var navEpoch: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case browser
+        case windowIndex
+        case tabIndex
+        case title
+        case url
+        case isActive
+        case navEpoch = "nav_epoch"
+    }
 
     public init(
         browser: String,
@@ -17,7 +28,8 @@ public struct BrowserTabInfo: Codable, Equatable, Sendable {
         tabIndex: Int,
         title: String,
         url: String,
-        isActive: Bool
+        isActive: Bool,
+        navEpoch: Int? = nil
     ) {
         self.browser = browser
         self.windowIndex = windowIndex
@@ -25,6 +37,7 @@ public struct BrowserTabInfo: Codable, Equatable, Sendable {
         self.title = title
         self.url = url
         self.isActive = isActive
+        self.navEpoch = navEpoch
     }
 }
 
@@ -447,15 +460,25 @@ public final class BrowserBridgeController: @unchecked Sendable {
     }
 
     /// Lists open tabs across windows in the target browser without bringing the browser to the foreground.
-    public func listTabs(browser: String? = nil) throws -> [BrowserTabInfo] {
+    /// Enforces TTL debug grant when a Chromium CDP endpoint is reachable (or `requireCDP == true`).
+    public func listTabs(browser: String? = nil, requireCDP: Bool = false) throws -> [BrowserTabInfo] {
         let appName = resolveBrowserAppName(preferred: browser)
         let isSafari = appName.lowercased().contains("safari")
 
         if !isSafari {
-            let targets = CDPBridge.shared.pageTargets()
-            if !targets.isEmpty {
-                return targets.enumerated().map { idx, t in
-                    BrowserTabInfo(browser: appName, windowIndex: 1, tabIndex: idx + 1, title: t.title, url: t.url, isActive: idx == 0)
+            let hasCDP = CDPBridge.shared.hasReachableEndpoint(browser: appName)
+            if hasCDP || requireCDP {
+                try CDPBridge.shared.grantManager.requireAuthorized(forBrowser: appName)
+                let targets = CDPBridge.shared.pageTargets(browser: appName)
+                if !targets.isEmpty {
+                    return targets.enumerated().map { idx, t in
+                        let key = "\(appName):cdp:\(t.id)"
+                        let epoch = BrowserNavigationEpochTracker.shared.observe(targetKey: key, url: t.url, title: t.title)
+                        return BrowserTabInfo(browser: appName, windowIndex: 1, tabIndex: idx + 1, title: t.title, url: t.url, isActive: idx == 0, navEpoch: epoch)
+                    }
+                }
+                if requireCDP {
+                    throw CDPBridge.unavailableError()
                 }
             }
         }
@@ -509,13 +532,19 @@ public final class BrowserBridgeController: @unchecked Sendable {
             let active = parts[2].lowercased() == "true"
             let title = parts[3]
             let url = parts[4]
+            let epoch = BrowserNavigationEpochTracker.shared.observe(
+                targetKey: "\(appName):w\(wIdx):t\(tIdx)",
+                url: url,
+                title: title
+            )
             tabs.append(BrowserTabInfo(
                 browser: appName,
                 windowIndex: wIdx,
                 tabIndex: tIdx,
                 title: title,
                 url: url,
-                isActive: active
+                isActive: active,
+                navEpoch: epoch
             ))
         }
         return tabs
@@ -594,20 +623,107 @@ public final class BrowserBridgeController: @unchecked Sendable {
     /// Navigates the active tab (or opens a new tab) to a URL in the background without stealing focus.
     /// Automatically isolates into a tucked background browser window when the user is watching media in `front window`
     /// or actively using the browser on a different site so the user's current view is never interrupted.
-    public func navigateURL(_ urlString: String, browser: String? = nil, newTab: Bool = false) throws -> ActionOutcome {
+    private func enforceCDPGrantIfNeeded(appName: String, requireCDP: Bool) throws -> Bool {
+        let isSafari = appName.lowercased().contains("safari")
+        if isSafari {
+            if requireCDP { throw CDPBridge.unavailableError() }
+            return false
+        }
+        let reachable = CDPBridge.shared.hasReachableEndpoint(browser: appName)
+        if reachable || requireCDP {
+            try CDPBridge.shared.grantManager.requireAuthorized(forBrowser: appName)
+            return reachable
+        }
+        return false
+    }
+
+    private func navEpochTargetKey(appName: String, tabFilter: String?) -> String {
+        if let f = tabFilter, !f.isEmpty {
+            return "\(appName):filter:\(f.lowercased())"
+        }
+        return "\(appName):active"
+    }
+
+    private func probeLiveNavState(appName: String, tabFilter: String?, useCDP: Bool) -> (url: String, title: String?, token: String?)? {
+        let probeJS = BrowserNavigationEpochTracker.navEpochProbeScript
+        let raw: String?
+        if useCDP {
+            raw = try? CDPBridge.shared.evaluate(probeJS, tabFilter: tabFilter, browser: appName)
+        } else {
+            raw = try? evaluateJavaScriptRawAppleScript(probeJS, appName: appName, tabFilter: tabFilter)
+        }
+        guard let str = raw,
+              let data = str.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let url = obj["url"] as? String else {
+            return nil
+        }
+        return (url, obj["title"] as? String, obj["token"] as? String)
+    }
+
+    private func verifyNavEpochIfNeeded(
+        expectedNavEpoch: Int?,
+        appName: String,
+        tabFilter: String?,
+        useCDP: Bool
+    ) throws -> Int? {
+        let key = navEpochTargetKey(appName: appName, tabFilter: tabFilter)
+        guard let expected = expectedNavEpoch else {
+            return BrowserNavigationEpochTracker.shared.currentEpoch(for: key)
+        }
+        if let live = probeLiveNavState(appName: appName, tabFilter: tabFilter, useCDP: useCDP) {
+            return try BrowserNavigationEpochTracker.shared.verify(
+                targetKey: key,
+                expectedEpoch: expected,
+                currentURL: live.url,
+                currentTitle: live.title,
+                currentDocumentToken: live.token,
+                browserName: appName
+            )
+        }
+        if let known = BrowserNavigationEpochTracker.shared.currentEpoch(for: key), known != expected {
+            let refusal = RefusalDetails(
+                refusalCode: .navEpochMismatch,
+                reason: "Browser target '\(key)' nav_epoch mismatch (expected \(expected), current \(known)).",
+                suggestion: "Re-read the tab with cux_browser(action='dom') or cux_snapshot before retrying.",
+                requiresFocus: false,
+                targetApp: appName,
+                currentNavEpoch: known,
+                expectedNavEpoch: expected
+            )
+            throw OCUError.refused(refusal, code: .navEpochMismatch)
+        }
+        return expected
+    }
+
+    public func navigateURL(
+        _ urlString: String,
+        browser: String? = nil,
+        newTab: Bool = false,
+        expectedNavEpoch: Int? = nil,
+        requireCDP: Bool = false
+    ) throws -> ActionOutcome {
         let start = Date()
         let appName = resolveBrowserAppName(preferred: browser)
         let escapedURL = urlString.replacingOccurrences(of: "\"", with: "\\\"")
         let isSafari = appName.lowercased().contains("safari")
+        let useCDP = try enforceCDPGrantIfNeeded(appName: appName, requireCDP: requireCDP)
+        _ = try verifyNavEpochIfNeeded(expectedNavEpoch: expectedNavEpoch, appName: appName, tabFilter: nil, useCDP: useCDP)
+        let navKey = navEpochTargetKey(appName: appName, tabFilter: nil)
 
-        if !isSafari, CDPBridge.shared.isAvailable,
-           (try? CDPBridge.shared.navigate(urlString, newTab: newTab)) != nil {
+        if !isSafari, useCDP,
+           (try? CDPBridge.shared.navigate(urlString, newTab: newTab, browser: appName)) != nil {
+            let epoch = BrowserNavigationEpochTracker.shared.bumpOnNavigate(targetKey: navKey, newURL: urlString)
             return ActionOutcome(
                 action: "browser_navigate",
                 targetDescription: "\(appName) -> \(urlString)",
-                details: "background navigation via CDP (\(newTab ? "new tab" : "active tab"))",
-                elapsedMs: Int(Date().timeIntervalSince(start) * 1000)
+                details: "background navigation via CDP (\(newTab ? "new tab" : "active tab")), nav_epoch=\(epoch)",
+                elapsedMs: Int(Date().timeIntervalSince(start) * 1000),
+                navEpoch: epoch
             )
+        }
+        if requireCDP {
+            throw CDPBridge.unavailableError()
         }
 
         if isSafari {
@@ -845,30 +961,77 @@ public final class BrowserBridgeController: @unchecked Sendable {
         if let tab = activeTabInfo(browser: appName) {
             landed = " → Win \(tab.windowIndex) Tab \(tab.tabIndex): \(tab.title.prefix(60)) — \(tab.url.prefix(100))"
         }
+        let epoch = BrowserNavigationEpochTracker.shared.bumpOnNavigate(targetKey: navKey, newURL: urlString)
         return ActionOutcome(
             action: "browser_navigate",
             targetDescription: "\(appName) -> \(urlString)",
-            details: "background navigation (\(newTab ? "new tab" : "same tab"))\(landed)",
-            elapsedMs: Int(Date().timeIntervalSince(start) * 1000)
+            details: "background navigation (\(newTab ? "new tab" : "same tab"))\(landed), nav_epoch=\(epoch)",
+            elapsedMs: Int(Date().timeIntervalSince(start) * 1000),
+            navEpoch: epoch
         )
+    }
+
+    private func evaluateJavaScriptRawAppleScript(_ jsCode: String, appName: String, tabFilter: String?) throws -> String {
+        let escapedJS = jsCode
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: " ")
+        let isSafari = appName.lowercased().contains("safari")
+        let script: String
+        if isSafari {
+            script = """
+            tell application "Safari"
+                return do JavaScript "\(escapedJS)" in current tab of front window
+            end tell
+            """
+        } else if let filter = tabFilter, !filter.isEmpty {
+            let escapedFilter = filter.replacingOccurrences(of: "\"", with: "\\\"")
+            script = """
+            tell application "\(appName)"
+                repeat with w in windows
+                    repeat with t in tabs of w
+                        if (title of t contains "\(escapedFilter)") or (URL of t contains "\(escapedFilter)") then
+                            return execute t javascript "\(escapedJS)"
+                        end if
+                    end repeat
+                end repeat
+                return execute active tab of front window javascript "\(escapedJS)"
+            end tell
+            """
+        } else {
+            script = """
+            tell application "\(appName)"
+                return execute active tab of front window javascript "\(escapedJS)"
+            end tell
+            """
+        }
+        return try runAppleScript(script)
     }
 
     /// Evaluates JavaScript in the target browser's active tab (or pinned background window / tab matching filter) in the background.
     public func evaluateJavaScript(
         _ jsCode: String,
         browser: String? = nil,
-        tabFilter: String? = nil
+        tabFilter: String? = nil,
+        expectedNavEpoch: Int? = nil,
+        requireCDP: Bool = false
     ) throws -> ActionOutcome {
         let start = Date()
         let appName = resolveBrowserAppName(preferred: browser)
-        if !appName.lowercased().contains("safari"), CDPBridge.shared.isAvailable {
-            let value = try CDPBridge.shared.evaluate(jsCode, tabFilter: tabFilter)
+        let useCDP = try enforceCDPGrantIfNeeded(appName: appName, requireCDP: requireCDP)
+        let epoch = try verifyNavEpochIfNeeded(expectedNavEpoch: expectedNavEpoch, appName: appName, tabFilter: tabFilter, useCDP: useCDP)
+        if !appName.lowercased().contains("safari"), useCDP {
+            let value = try CDPBridge.shared.evaluate(jsCode, tabFilter: tabFilter, browser: appName)
             return ActionOutcome(
                 action: "browser_eval",
                 targetDescription: "\(appName) JS Evaluation (CDP)",
                 details: value.isEmpty ? "(undefined)" : value,
-                elapsedMs: Int(Date().timeIntervalSince(start) * 1000)
+                elapsedMs: Int(Date().timeIntervalSince(start) * 1000),
+                navEpoch: epoch
             )
+        }
+        if requireCDP {
+            throw CDPBridge.unavailableError()
         }
         let escapedJS = jsCode
             .replacingOccurrences(of: "\\", with: "\\\\")
@@ -1027,7 +1190,7 @@ public final class BrowserBridgeController: @unchecked Sendable {
         el.setAttribute('data-cux-ref',ref);
         out.push({ref:ref,role:role,name:name,value:val,x:r.left,y:r.top,w:r.width,h:r.height,disabled:el.disabled===true,checked:(el.checked===true)?true:null,focused:document.activeElement===el});
         }
-        return JSON.stringify({title:document.title,url:location.href,sx:window.screenX,sy:window.screenY,ow:window.outerWidth,oh:window.outerHeight,iw:vw,ih:vh,dpr:window.devicePixelRatio||1,vvScale:(window.visualViewport&&window.visualViewport.scale)||1,els:out});
+        return JSON.stringify({title:document.title,url:location.href,navToken:(window.__cuxNavToken||(window.__cuxNavToken=Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,8))),sx:window.screenX,sy:window.screenY,ow:window.outerWidth,oh:window.outerHeight,iw:vw,ih:vh,dpr:window.devicePixelRatio||1,vvScale:(window.visualViewport&&window.visualViewport.scale)||1,els:out});
         })()
         """#
     }
@@ -1122,7 +1285,19 @@ public final class BrowserBridgeController: @unchecked Sendable {
             ))
         }
 
+        let pageURL = obj["url"] as? String
+        let navToken = obj["navToken"] as? String
+        let navKey = navEpochTargetKey(appName: resolved, tabFilter: tabFilter)
+        let navEpoch = BrowserNavigationEpochTracker.shared.observe(
+            targetKey: navKey,
+            url: pageURL ?? "",
+            title: pageTitle,
+            documentToken: navToken
+        )
+        let allocated = ElementSnapshotStore.shared.allocateNextSnapshotVersion()
         let snapshot = SnapshotResult(
+            snapshotId: allocated.id,
+            snapshotVersion: allocated.version,
             activeApp: resolved,
             activePid: pid,
             windowID: effWid,
@@ -1133,17 +1308,25 @@ public final class BrowserBridgeController: @unchecked Sendable {
             ocrCount: 0,
             elements: elements,
             domCount: elements.count,
-            pageURL: obj["url"] as? String
+            pageURL: pageURL,
+            navEpoch: navEpoch
         )
         ElementSnapshotStore.shared.saveSnapshot(snapshot)
         return snapshot
     }
 
     /// Scrolls a DOM ref into view FIRST and computes its post-scroll live screen coordinates before cursor glide.
-    public func prepareDOMRefForClick(_ domRef: String, browser: String? = nil, tabFilter: String? = nil) throws -> PreparedDOMTarget {
+    public func prepareDOMRefForClick(
+        _ domRef: String,
+        browser: String? = nil,
+        tabFilter: String? = nil,
+        expectedNavEpoch: Int? = nil,
+        requireCDP: Bool = false
+    ) throws -> PreparedDOMTarget {
         let appName = resolveBrowserAppName(preferred: browser)
         let safeRef = domRef.filter { $0.isLetter || $0.isNumber }
-        let useCDP = !appName.lowercased().contains("safari") && CDPBridge.shared.isAvailable
+        let useCDP = try enforceCDPGrantIfNeeded(appName: appName, requireCDP: requireCDP)
+        _ = try verifyNavEpochIfNeeded(expectedNavEpoch: expectedNavEpoch, appName: appName, tabFilter: tabFilter, useCDP: useCDP)
         func stale() -> OCUError {
             OCUError(code: .elementStale, message: "DOM element \(domRef) is no longer on the page.", recoveryHint: "Run `cux snapshot` again to refresh element references.")
         }
@@ -1266,28 +1449,33 @@ public final class BrowserBridgeController: @unchecked Sendable {
         clearFirst: Bool,
         submit: Bool,
         browser: String? = nil,
-        tabFilter: String? = nil
+        tabFilter: String? = nil,
+        expectedNavEpoch: Int? = nil,
+        requireCDP: Bool = false
     ) throws -> ActionOutcome {
         let start = Date()
         let appName = resolveBrowserAppName(preferred: browser)
         let safeRef = domRef.filter { $0.isLetter || $0.isNumber }
         let literal = Self.jsLiteral(text)
+        let useCDP = try enforceCDPGrantIfNeeded(appName: appName, requireCDP: requireCDP)
+        let epoch = try verifyNavEpochIfNeeded(expectedNavEpoch: expectedNavEpoch, appName: appName, tabFilter: tabFilter, useCDP: useCDP)
         func stale() -> OCUError {
             OCUError(code: .elementStale, message: "DOM element \(domRef) is no longer on the page.", recoveryHint: "Run `cux snapshot` again to refresh element references.")
         }
 
-        if !appName.lowercased().contains("safari"), CDPBridge.shared.isAvailable {
+        if !appName.lowercased().contains("safari"), useCDP {
             let prepare = #"""
             (function(){var el=document.querySelector('[data-cux-ref="\#(safeRef)"]');if(!el){return 'ERR_STALE';}el.scrollIntoView({block:'center',inline:'center'});el.focus();var clear=\#(clearFirst ? "true" : "false");if(el.isContentEditable){if(clear){document.execCommand('selectAll');}}else if(typeof el.select==='function'&&typeof el.value==='string'){if(clear){el.select();}else{var n=el.value.length;try{el.setSelectionRange(n,n);}catch(e){}}}return 'OK';})()
             """#
-            if try CDPBridge.shared.evaluate(prepare, tabFilter: tabFilter) == "ERR_STALE" { throw stale() }
-            try CDPBridge.shared.typeText(text, tabFilter: tabFilter)
-            if submit { try CDPBridge.shared.pressEnter(tabFilter: tabFilter) }
+            if try CDPBridge.shared.evaluate(prepare, tabFilter: tabFilter, browser: appName) == "ERR_STALE" { throw stale() }
+            try CDPBridge.shared.typeText(text, tabFilter: tabFilter, browser: appName)
+            if submit { try CDPBridge.shared.pressEnter(tabFilter: tabFilter, browser: appName) }
             return ActionOutcome(
                 action: "type(dom-cdp)",
                 targetDescription: domRef,
                 details: "length=\(text.count), submit=\(submit), mode=cdp-key-events (trusted keydown/input/keyup)",
-                elapsedMs: Int(Date().timeIntervalSince(start) * 1000)
+                elapsedMs: Int(Date().timeIntervalSince(start) * 1000),
+                navEpoch: epoch
             )
         }
 
@@ -1356,11 +1544,23 @@ public final class BrowserBridgeController: @unchecked Sendable {
 
     /// Clicks a DOM element by `dN` reference, CSS selector, or text content in the background,
     /// animating the virtual cursor, target highlight, and click ripple onto the element's live screen position first.
-    public func clickDOMSelector(_ selectorOrText: String, browser: String? = nil, tabFilter: String? = nil) throws -> ActionOutcome {
+    public func clickDOMSelector(
+        _ selectorOrText: String,
+        browser: String? = nil,
+        tabFilter: String? = nil,
+        expectedNavEpoch: Int? = nil,
+        requireCDP: Bool = false
+    ) throws -> ActionOutcome {
         let trimmed = selectorOrText.trimmingCharacters(in: .whitespaces)
         let refCandidate = trimmed.hasPrefix("@") ? String(trimmed.dropFirst()) : trimmed
         if refCandidate.range(of: #"^d\d+$"#, options: .regularExpression) != nil {
-            let prepared = try prepareDOMRefForClick(refCandidate, browser: browser, tabFilter: tabFilter)
+            let prepared = try prepareDOMRefForClick(
+                refCandidate,
+                browser: browser,
+                tabFilter: tabFilter,
+                expectedNavEpoch: expectedNavEpoch,
+                requireCDP: requireCDP
+            )
             if let wid = prepared.windowID, wid > 0, prepared.pid > 0 {
                 MouseController.shared.saveTargetContext(pid: prepared.pid, windowID: wid, bounds: prepared.windowBounds, appName: prepared.appName)
                 KillSwitchMonitor.shared.emitHUDEvent(
@@ -1410,7 +1610,13 @@ public final class BrowserBridgeController: @unchecked Sendable {
             });
         })()
         """
-        let located = try evaluateJavaScript(locateJS, browser: appName, tabFilter: tabFilter)
+        let located = try evaluateJavaScript(
+            locateJS,
+            browser: appName,
+            tabFilter: tabFilter,
+            expectedNavEpoch: expectedNavEpoch,
+            requireCDP: requireCDP
+        )
         let rawDetails = located.details ?? ""
         if rawDetails == "ERR_DOM_NOT_FOUND" || rawDetails.isEmpty {
             return ActionOutcome(action: "browser_click", targetDescription: selectorOrText, details: "ERR_DOM_NOT_FOUND: \(selectorOrText)")
@@ -1478,20 +1684,23 @@ public final class BrowserBridgeController: @unchecked Sendable {
     }
 
     /// Returns the compact DOM text snapshot (`@eN|dom|role|x,y|label`) of the active tab.
-    public func extractDOMSummary(browser: String? = nil, tabFilter: String? = nil) throws -> ActionOutcome {
+    public func extractDOMSummary(browser: String? = nil, tabFilter: String? = nil, requireCDP: Bool = false) throws -> ActionOutcome {
         let start = Date()
+        let appName = resolveBrowserAppName(preferred: browser)
+        _ = try enforceCDPGrantIfNeeded(appName: appName, requireCDP: requireCDP)
         guard let snap = captureDOMSnapshot(appName: browser, tabFilter: tabFilter) else {
             throw OCUError(
                 code: .actionFailed,
                 message: "Could not read the page DOM.",
-                recoveryHint: "Launch Chrome via `cux browser debug` (CDP), or enable 'View > Developer > Allow JavaScript from Apple Events'."
+                recoveryHint: "Enable 'chrome://inspect/#remote-debugging' (Chromium 144+) + run 'cux browser grant --ttl 30m', or enable 'View > Developer > Allow JavaScript from Apple Events'."
             )
         }
         return ActionOutcome(
             action: "browser_dom",
             targetDescription: "\(snap.activeApp): \(snap.windowTitle ?? "")",
             details: snap.formatCompact(),
-            elapsedMs: Int(Date().timeIntervalSince(start) * 1000)
+            elapsedMs: Int(Date().timeIntervalSince(start) * 1000),
+            navEpoch: snap.navEpoch
         )
     }
 
@@ -1502,18 +1711,26 @@ public final class BrowserBridgeController: @unchecked Sendable {
         return ActionOutcome(
             action: "browser_debug",
             targetDescription: appName,
-            details: "Launched with --remote-debugging-port=\(CDPBridge.defaultPort) --user-data-dir=\(CDPBridge.debugProfileDirectory). Sign in once in this profile; CDP is then used automatically.",
+            details: "Launched with --remote-debugging-port=\(CDPBridge.defaultPort) --user-data-dir=\(CDPBridge.debugProfileDirectory). Authorize with 'cux browser grant --ttl 30m'.",
             elapsedMs: 0
         )
     }
 
-    /// Reports which transport (CDP / AppleScript) is currently usable.
-    public func transportStatus() -> String {
-        let targets = CDPBridge.shared.pageTargets()
-        if targets.isEmpty {
-            return "cdp: unavailable (ports \(CDPBridge.shared.candidatePorts)) — using AppleScript fallback"
+    /// Reports discovered transports (Chromium 144+ `DevToolsActivePort`, legacy CDP ports, AppleScript fallback) and TTL grant state.
+    public func transportStatus(browser: String? = nil) -> String {
+        let endpoints = CDPBridge.shared.discoverEndpoints(preferredBrowser: browser)
+        let grant = CDPBridge.shared.grantManager.status(forBrowser: browser)
+        if endpoints.isEmpty {
+            return "cdp: unavailable (no DevToolsActivePort or legacy port \(CDPBridge.shared.candidatePorts)) — AppleScript fallback available | grant: \(grant.state.rawValue) (\(grant.message))"
         }
-        return "cdp: available on port \(targets[0].port), \(targets.count) page tab(s)"
+        let epDesc = endpoints.map { ep in
+            "\(ep.browser)[\(ep.source.rawValue):\(ep.port)]"
+        }.joined(separator: ", ")
+        if !grant.authorized {
+            return "cdp: discovered [\(epDesc)] | grant: \(grant.state.rawValue) — run 'cux browser grant --ttl 30m' before attaching | \(grant.message)"
+        }
+        let count = CDPBridge.shared.pageTargets(browser: browser).count
+        return "cdp: authorized [\(epDesc)], \(count) page tab(s) | grant: active (\(grant.remainingSeconds ?? 0)s remaining)"
     }
 
     private func runAppleScript(_ source: String) throws -> String {

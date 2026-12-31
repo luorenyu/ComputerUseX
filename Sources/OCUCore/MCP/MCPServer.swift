@@ -176,6 +176,10 @@ public final class MCPServer: @unchecked Sendable {
                   let data = try? encoder.encode(apps),
                   let str = String(data: data, encoding: .utf8) {
             contentBlocks.append(["type": "text", "text": str])
+        } else if let grant = resp.browserGrant,
+                  let data = try? encoder.encode(grant),
+                  let str = String(data: data, encoding: .utf8) {
+            contentBlocks.append(["type": "text", "text": str])
         } else if let bill = resp.bill {
             contentBlocks.append(["type": "text", "text": bill.formatReceiptText()])
         } else if let outcome = resp.outcome,
@@ -246,14 +250,18 @@ public final class MCPServer: @unchecked Sendable {
                 modelName: arguments["model"] as? String
             )
         case "cux_browser":
+            let parsedTTL: Int? = intVal(arguments["ttl_seconds"]) ?? (arguments["ttl"] as? String).flatMap { BrowserDebugGrantManager.parseTTLSeconds($0) }
             return IPCRequest(
                 command: "browser",
                 app: arguments["browser"] as? String,
                 windowTitle: arguments["tab_filter"] as? String,
                 role: arguments["action"] as? String ?? "tabs",
                 target: arguments["selector"] as? String,
-                text: (arguments["url"] as? String) ?? (arguments["js"] as? String) ?? (arguments["selector"] as? String),
-                launch: arguments["new_tab"] as? Bool ?? true
+                text: (arguments["url"] as? String) ?? (arguments["js"] as? String) ?? (arguments["selector"] as? String) ?? (arguments["ttl"] as? String),
+                launch: arguments["new_tab"] as? Bool ?? true,
+                expectedNavEpoch: intVal(arguments["nav_epoch"]),
+                ttlSeconds: parsedTTL,
+                requireCDP: arguments["require_cdp"] as? Bool
             )
         case "cux_sandbox":
             return IPCRequest(
@@ -310,7 +318,8 @@ public final class MCPServer: @unchecked Sendable {
                 axNative: arguments["ax_native"] as? Bool ?? false,
                 focus: arguments["focus"] as? Bool ?? false,
                 confirm: arguments["confirm"] as? Bool,
-                snapshotId: arguments["snapshot_id"] as? String
+                snapshotId: arguments["snapshot_id"] as? String,
+                expectedNavEpoch: intVal(arguments["nav_epoch"])
             )
         case "cux_move":
             return IPCRequest(
@@ -338,6 +347,7 @@ public final class MCPServer: @unchecked Sendable {
                 focus: arguments["focus"] as? Bool ?? false,
                 force: arguments["force"] as? Bool,
                 snapshotId: arguments["snapshot_id"] as? String,
+                expectedNavEpoch: intVal(arguments["nav_epoch"]),
                 outputPath: (arguments["image"] as? String) ?? (arguments["file"] as? String)
             )
         case "cux_batch":
@@ -547,6 +557,7 @@ public final class MCPServer: @unchecked Sendable {
                     "properties": [
                         "target": ["type": "string", "description": "Element reference like '@e1', versioned 's3:@e1', or visible text label"],
                         "snapshot_id": ["type": "string", "description": "Optional snapshot version ID to validate target freshness (rejects stale_snapshot on mismatch)"],
+                        "nav_epoch": ["type": "integer", "description": "Optional expected browser nav_epoch (rejects nav_epoch_mismatch if the page navigated)"],
                         "x": ["type": "number", "description": "Screen X coordinate (if target is not specified)"],
                         "y": ["type": "number", "description": "Screen Y coordinate (if target is not specified)"],
                         "dx": ["type": "number", "description": "Relative X offset in points from target anchor (e.g. -150 to click left of @e37)"],
@@ -584,6 +595,7 @@ public final class MCPServer: @unchecked Sendable {
                         "image": ["type": "string", "description": "Optional local image file path (PNG/JPG) to paste into the input box via native Paste menu item"],
                         "target": ["type": "string", "description": "Optional element reference (@e1 or s3:@e1) to click before typing"],
                         "snapshot_id": ["type": "string", "description": "Optional snapshot version ID to validate target freshness"],
+                        "nav_epoch": ["type": "integer", "description": "Optional expected browser nav_epoch (rejects nav_epoch_mismatch if the page navigated)"],
                         "x": ["type": "number", "description": "Optional X coordinate to click before typing"],
                         "y": ["type": "number", "description": "Optional Y coordinate to click before typing"],
                         "dx": ["type": "number", "description": "Optional relative X offset from target to click before typing"],
@@ -633,6 +645,7 @@ public final class MCPServer: @unchecked Sendable {
                         "dx": ["type": "number", "description": "Horizontal scroll delta in pixels (default: 0)"],
                         "target": ["type": "string", "description": "Optional element reference (@e1 or s3:@e1) to hover before scrolling"],
                         "snapshot_id": ["type": "string", "description": "Optional snapshot version ID to validate target freshness"],
+                        "nav_epoch": ["type": "integer", "description": "Optional expected browser nav_epoch (rejects nav_epoch_mismatch if the page navigated)"],
                         "x": ["type": "number", "description": "Optional X coordinate to hover before scrolling"],
                         "y": ["type": "number", "description": "Optional Y coordinate to hover before scrolling"],
                         "to": ["type": "string", "enum": ["top", "bottom"], "description": "Jump to the top or bottom of the page/view (overrides dx/dy)"],
@@ -649,6 +662,7 @@ public final class MCPServer: @unchecked Sendable {
                         "from": ["type": "string", "description": "Start element reference (@e1 or s3:@e1)"],
                         "to": ["type": "string", "description": "Destination element reference (@e2 or s3:@e2)"],
                         "snapshot_id": ["type": "string", "description": "Optional snapshot version ID to validate target freshness"],
+                        "nav_epoch": ["type": "integer", "description": "Optional expected browser nav_epoch (rejects nav_epoch_mismatch if the page navigated)"],
                         "from_x": ["type": "number", "description": "Start X coordinate"],
                         "from_y": ["type": "number", "description": "Start Y coordinate"],
                         "to_x": ["type": "number", "description": "Destination X coordinate"],
@@ -671,17 +685,21 @@ public final class MCPServer: @unchecked Sendable {
             ],
             [
                 "name": "cux_browser",
-                "description": "Zero-focus background browser DOM/JS bridge for Google Chrome, Arc, Edge, Brave, and Safari. List open tabs, navigate URLs, evaluate JavaScript, extract DOM elements, or click CSS selectors without activating the browser window. Uses Chrome DevTools Protocol when Chrome was launched via action 'debug' (port 9222), otherwise AppleScript. Click accepts 'dN' DOM refs from 'dom'.",
+                "description": "Zero-focus background browser DOM/JS bridge for Google Chrome, Arc, Edge, Brave, and Safari. Supports Chromium 144+ native DevToolsActivePort discovery, legacy port 9222 CDP, AppleScript fallback (incl. Safari), TTL debug authorization grants ('grant'/'revoke'/'auth_status'), and nav_epoch race guards.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "action": ["type": "string", "enum": ["tabs", "navigate", "eval", "click", "dom", "debug", "status"], "description": "Browser operation (default: tabs)"],
-                        "browser": ["type": "string", "description": "Optional browser name ('Google Chrome', 'Safari', 'Arc', 'Microsoft Edge')"],
+                        "action": ["type": "string", "enum": ["tabs", "navigate", "eval", "click", "dom", "debug", "status", "grant", "revoke", "auth_status"], "description": "Browser operation (default: tabs)"],
+                        "browser": ["type": "string", "description": "Optional browser name ('Google Chrome', 'Safari', 'Arc', 'Microsoft Edge', 'Brave Browser')"],
                         "url": ["type": "string", "description": "URL for 'navigate' action"],
                         "js": ["type": "string", "description": "JavaScript code for 'eval' action"],
-                        "selector": ["type": "string", "description": "CSS selector or button text for 'click' action"],
+                        "selector": ["type": "string", "description": "CSS selector, button text, or 'dN' DOM ref for 'click' action"],
                         "tab_filter": ["type": "string", "description": "Optional tab title or URL substring to target a specific background tab"],
-                        "new_tab": ["type": "boolean", "description": "Open URL in a new tab (default: true). Set false to replace the current tab."]
+                        "new_tab": ["type": "boolean", "description": "Open URL in a new tab (default: true). Set false to replace the current tab."],
+                        "ttl_seconds": ["type": "integer", "description": "TTL in seconds for action='grant' (default: 1800 / 30m)"],
+                        "ttl": ["type": "string", "description": "Optional human-friendly TTL string for action='grant' (e.g. '30m', '1h', '90s')"],
+                        "nav_epoch": ["type": "integer", "description": "Expected browser nav_epoch; rejects with nav_epoch_mismatch if the page navigated since read"],
+                        "require_cdp": ["type": "boolean", "description": "Require CDP transport (refuses with browser_auth_required/browser_grant_expired if unauthorized)"]
                     ]
                 ]
             ],

@@ -96,7 +96,7 @@ struct OCUCLI {
             "right", "middle", "double", "ax-native",
             "virtual", "physical", "submit", "enter", "clear", "no-launch",
             "finish", "show", "new-tab", "same-tab", "no-dom", "confirm", "force", "require-focus",
-            "focus", "diff"
+            "focus", "diff", "require-cdp"
         ]
 
         var i = 0
@@ -264,7 +264,8 @@ struct OCUCLI {
 
         case "browser":
             let subAction = flags["action"] ?? positional.first ?? "tabs"
-            let argVal = flags["url"] ?? flags["eval"] ?? flags["js"] ?? flags["selector"] ?? (positional.count > 1 ? positional.dropFirst().joined(separator: " ") : nil)
+            let argVal = flags["url"] ?? flags["eval"] ?? flags["js"] ?? flags["selector"] ?? flags["ttl"] ?? (positional.count > 1 ? positional.dropFirst().joined(separator: " ") : nil)
+            let ttlSeconds = flags["ttl-seconds"].flatMap { Int($0) } ?? flags["ttl"].flatMap { BrowserDebugGrantManager.parseTTLSeconds($0) }
             return IPCRequest(
                 command: "browser",
                 app: flags["app"] ?? flags["browser"],
@@ -273,6 +274,9 @@ struct OCUCLI {
                 target: flags["selector"] ?? argVal,
                 text: argVal,
                 launch: !boolFlags.contains("same-tab"),
+                expectedNavEpoch: flags["nav-epoch"].flatMap { Int($0) },
+                ttlSeconds: ttlSeconds,
+                requireCDP: boolFlags.contains("require-cdp") ? true : nil,
                 agentName: flags["agent"],
                 modelName: flags["model"]
             )
@@ -340,6 +344,7 @@ struct OCUCLI {
                 focus: boolFlags.contains("focus") || flags["focus"] == "true",
                 confirm: boolFlags.contains("confirm") ? true : nil,
                 snapshotId: flags["snapshot-id"],
+                expectedNavEpoch: flags["nav-epoch"].flatMap { Int($0) },
                 virtualCursor: isVirtual
             )
 
@@ -387,6 +392,7 @@ struct OCUCLI {
                 focus: boolFlags.contains("focus") || flags["focus"] == "true",
                 force: boolFlags.contains("force") ? true : nil,
                 snapshotId: flags["snapshot-id"],
+                expectedNavEpoch: flags["nav-epoch"].flatMap { Int($0) },
                 virtualCursor: isVirtual,
                 outputPath: flags["image"] ?? flags["file"]
             )
@@ -542,6 +548,10 @@ struct OCUCLI {
             }
         } else if let bill = resp.bill {
             print(bill.formatReceiptText())
+        }
+
+        if let grant = resp.browserGrant {
+            print("🔐 Browser Debug Grant [\(grant.state.rawValue)] authorized=\(grant.authorized) | \(grant.message)")
         }
 
         if let apps = resp.apps {
