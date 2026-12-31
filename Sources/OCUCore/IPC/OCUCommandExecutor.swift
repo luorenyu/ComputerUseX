@@ -621,62 +621,7 @@ public final class OCUCommandExecutor: @unchecked Sendable {
     }
 
     private func handleBatch(_ request: IPCRequest, isDaemonContext: Bool) throws -> IPCResponse {
-        guard let steps = request.steps, !steps.isEmpty else {
-            throw OCUError(
-                code: .invalidArguments,
-                message: "Batch command requires a non-empty 'steps' array.",
-                recoveryHint: "Provide steps to execute sequentially."
-            )
-        }
-        ActionVisualChoreographer.shared.beginBatch()
-        defer { ActionVisualChoreographer.shared.endBatch() }
-        let batchStart = Date()
-        var outcomes: [ActionOutcome] = []
-        var lastSnapshot: SnapshotResult? = nil
-        for (idx, var step) in steps.enumerated() {
-            if step.virtualCursor == nil { step.virtualCursor = request.virtualCursor }
-            if step.agentName == nil { step.agentName = request.agentName }
-            if step.modelName == nil { step.modelName = request.modelName }
-            let stepResp = execute(step, isDaemonContext: isDaemonContext)
-            if !stepResp.ok {
-                return IPCResponse(
-                    id: request.id,
-                    ok: false,
-                    snapshot: lastSnapshot,
-                    batchOutcomes: outcomes,
-                    refusal: stepResp.refusal,
-                    error: stepResp.error
-                )
-            }
-            if let out = stepResp.outcome {
-                outcomes.append(out)
-            }
-            if let snap = stepResp.snapshot {
-                lastSnapshot = snap
-                outcomes.append(ActionOutcome(
-                    action: "snapshot",
-                    targetDescription: "\(snap.activeApp) (\(snap.elements.count) elements)",
-                    elapsedMs: 0
-                ))
-            }
-            if idx + 1 < steps.count {
-                Thread.sleep(forTimeInterval: 0.08)
-            }
-        }
-        let totalMs = Int(Date().timeIntervalSince(batchStart) * 1000)
-        let summary = ActionOutcome(
-            action: "batch(\(steps.count) steps)",
-            targetDescription: outcomes.map { "\($0.action):\($0.targetDescription)" }.joined(separator: " -> "),
-            point: outcomes.last?.point,
-            elapsedMs: totalMs
-        )
-        return IPCResponse(
-            id: request.id,
-            ok: true,
-            snapshot: lastSnapshot,
-            outcome: summary,
-            batchOutcomes: outcomes
-        )
+        BatchExecutionEngine.shared.execute(request, isDaemonContext: isDaemonContext)
     }
 
     private func handlePress(_ request: IPCRequest, telemetry: inout CommandTelemetryState) throws -> IPCResponse {

@@ -114,6 +114,14 @@ public final class MCPServer: @unchecked Sendable {
                let oObj = try? JSONSerialization.jsonObject(with: oData) {
                 payload["outcome"] = oObj
             }
+            if let report = resp.batchReport,
+               let bData = try? JSONEncoder().encode(report),
+               let bObj = try? JSONSerialization.jsonObject(with: bData) {
+                payload["batch_report"] = bObj
+            }
+            if let diff = resp.snapshotDiff {
+                payload["trailing_diff_compact"] = diff.formatCompact()
+            }
             let errText: String
             if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
                let text = String(data: data, encoding: .utf8) {
@@ -134,7 +142,20 @@ public final class MCPServer: @unchecked Sendable {
 
         var contentBlocks: [[String: Any]] = []
 
-        if let diff = resp.snapshotDiff, req.since != nil {
+        if let report = resp.batchReport {
+            var batchPayload: [String: Any] = [:]
+            if let bData = try? JSONEncoder().encode(report),
+               let bObj = try? JSONSerialization.jsonObject(with: bData) as? [String: Any] {
+                batchPayload = bObj
+            }
+            if let strData = try? JSONSerialization.data(withJSONObject: batchPayload, options: [.prettyPrinted, .sortedKeys]),
+               let str = String(data: strData, encoding: .utf8) {
+                contentBlocks.append(["type": "text", "text": str])
+            }
+            if let diff = resp.snapshotDiff ?? report.trailingDiff {
+                contentBlocks.append(["type": "text", "text": diff.formatCompact()])
+            }
+        } else if let diff = resp.snapshotDiff, req.since != nil {
             contentBlocks.append([
                 "type": "text",
                 "text": diff.formatCompact()
@@ -358,7 +379,17 @@ public final class MCPServer: @unchecked Sendable {
                 return buildIPCRequest(for: "cux_\(stripped)", arguments: stepDict)
             }
             let anyCompact = (arguments["compact"] as? Bool ?? false) || parsedSteps.contains(where: { $0.compact == true })
-            return IPCRequest(command: "batch", compact: anyCompact, steps: parsedSteps)
+            return IPCRequest(
+                command: "batch",
+                focus: arguments["focus"] as? Bool,
+                compact: anyCompact,
+                confirm: arguments["confirm"] as? Bool,
+                snapshotId: arguments["snapshot_id"] as? String,
+                stopOnNoop: arguments["stop_on_noop"] as? Bool,
+                maxSteps: intVal(arguments["max_steps"]),
+                trailingDiff: arguments["trailing_diff"] as? Bool ?? true,
+                steps: parsedSteps
+            )
         case "cux_press":
             return IPCRequest(
                 command: "press",
@@ -610,15 +641,21 @@ public final class MCPServer: @unchecked Sendable {
             ],
             [
                 "name": "cux_batch",
-                "description": "Execute a sequence of UI actions (click, type, press, wait, snapshot) in a single atomic round-trip to minimize LLM turns and latency.",
+                "description": "Execute a sequence of UI actions with whole-batch preflight validation (schema, refs, snapshot version, confirm gate, focus-stealing guard), mid-batch circuit breaker (failure, refusal, modal/sheet/window switch, optional stop_on_noop), and a single trailing incremental snapshot diff receipt.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
                         "steps": [
                             "type": "array",
-                            "description": "Ordered list of action step objects (e.g. [{\"command\":\"click\",\"target\":\"@e22\"}, {\"command\":\"type\",\"target\":\"@e37\",\"dx\":-150,\"dy\":-45,\"text\":\"你好\",\"submit\":true}])",
+                            "description": "Ordered list of action step objects (e.g. [{\"command\":\"click\",\"target\":\"s1:@e22\"}, {\"command\":\"type\",\"target\":\"s1:@e37\",\"text\":\"你好\",\"submit\":true}])",
                             "items": ["type": "object"]
-                        ]
+                        ],
+                        "focus": ["type": "boolean", "description": "Default focus permission inherited by steps that omit focus (default: false)"],
+                        "confirm": ["type": "boolean", "description": "Default confirm flag for destructive click steps (default: false)"],
+                        "snapshot_id": ["type": "string", "description": "Default snapshot version ID inherited by steps for preflight freshness validation"],
+                        "stop_on_noop": ["type": "boolean", "description": "Halt batch immediately if any step completes with suspected_noop (default: false)"],
+                        "max_steps": ["type": "integer", "description": "Maximum allowed step count in preflight (default: 20, hard max: 50)"],
+                        "trailing_diff": ["type": "boolean", "description": "Attach a single trailing incremental snapshot diff relative to pre-batch state (default: true)"]
                     ],
                     "required": ["steps"]
                 ]

@@ -96,7 +96,7 @@ struct OCUCLI {
             "right", "middle", "double", "ax-native",
             "virtual", "physical", "submit", "enter", "clear", "no-launch",
             "finish", "show", "new-tab", "same-tab", "no-dom", "confirm", "force", "require-focus",
-            "focus", "diff", "require-cdp"
+            "focus", "diff", "require-cdp", "stop-on-noop", "no-trailing-diff"
         ]
 
         var i = 0
@@ -409,7 +409,13 @@ struct OCUCLI {
             let isVirtual: Bool? = boolFlags.contains("physical") ? false : (boolFlags.contains("virtual") ? true : nil)
             return IPCRequest(
                 command: "batch",
+                focus: boolFlags.contains("focus") ? true : nil,
                 compact: anyCompact,
+                confirm: boolFlags.contains("confirm") ? true : nil,
+                snapshotId: flags["snapshot-id"],
+                stopOnNoop: boolFlags.contains("stop-on-noop") ? true : nil,
+                maxSteps: flags["max-steps"].flatMap { Int($0) },
+                trailingDiff: boolFlags.contains("no-trailing-diff") ? false : true,
                 virtualCursor: isVirtual,
                 steps: stepReqs
             )
@@ -514,6 +520,12 @@ struct OCUCLI {
             } else {
                 print("❌ Operation failed.")
             }
+            if let report = resp.batchReport {
+                print("   Batch: preflight=\(report.preflightPassed) executed=\(report.executedSteps)/\(report.totalSteps) skipped=\(report.skippedSteps) halt=\(report.haltReason ?? "-") @\(report.haltedAtStepIndex.map(String.init) ?? "-")")
+            }
+            if let diff = resp.snapshotDiff {
+                print(diff.formatCompact())
+            }
             return
         }
 
@@ -564,6 +576,14 @@ struct OCUCLI {
                     print("      └─ #\(win.windowId) \"\(title)\" [\(Int(win.frame.x)),\(Int(win.frame.y)) \(Int(win.frame.width))×\(Int(win.frame.height))]")
                 }
             }
+        }
+
+        if let report = resp.batchReport {
+            print("📦 Batch Report: executed=\(report.executedSteps)/\(report.totalSteps), skipped=\(report.skippedSteps), preflight=\(report.preflightPassed), elapsed=\(report.elapsedMs)ms")
+            if let diff = resp.snapshotDiff ?? report.trailingDiff {
+                print(diff.formatCompact())
+            }
+            return
         }
 
         if let diff = resp.snapshotDiff {

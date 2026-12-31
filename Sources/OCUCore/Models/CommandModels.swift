@@ -469,6 +469,7 @@ public struct IPCResponse: Codable, Sendable {
     public var snapshotDiff: SnapshotDiffResult?
     public var outcome: ActionOutcome?
     public var batchOutcomes: [ActionOutcome]?
+    public var batchReport: BatchExecutionReport?
     public var bill: UsageSessionBill?
     public var bills: [UsageSessionBill]?
     public var browserTabs: [BrowserTabInfo]?
@@ -488,6 +489,7 @@ public struct IPCResponse: Codable, Sendable {
         snapshotDiff: SnapshotDiffResult? = nil,
         outcome: ActionOutcome? = nil,
         batchOutcomes: [ActionOutcome]? = nil,
+        batchReport: BatchExecutionReport? = nil,
         bill: UsageSessionBill? = nil,
         bills: [UsageSessionBill]? = nil,
         browserTabs: [BrowserTabInfo]? = nil,
@@ -506,6 +508,7 @@ public struct IPCResponse: Codable, Sendable {
         self.snapshotDiff = snapshotDiff
         self.outcome = outcome
         self.batchOutcomes = batchOutcomes
+        self.batchReport = batchReport
         self.bill = bill
         self.bills = bills
         self.browserTabs = browserTabs
