@@ -35,10 +35,12 @@ You can call the **`cux_*` MCP tools** (`cux_snapshot`, `cux_click`, `cux_type`,
     ```
 
 ## Hardening Guardrails
-- Background-first actions return structured `refusal_code` (`background_unavailable`, `target_occluded`, `window_scope_unproven`, `focus_required`, `stale_snapshot`, `confirmation_required`, `browser_auth_required`, `browser_grant_expired`, `nav_epoch_mismatch`, `batch_preflight_failed`, `batch_circuit_broken`) unless `focus: true` / `--focus` is explicitly requested.
+- Background-first actions return structured `refusal_code` (`background_unavailable`, `target_occluded`, `window_scope_unproven`, `focus_required`, `stale_snapshot`, `confirmation_required`, `browser_auth_required`, `browser_grant_expired`, `nav_epoch_mismatch`, `batch_preflight_failed`, `batch_circuit_broken`) with focus receipt fields (`frontmost_app_before`, `frontmost_app_after`, `focus_stolen`, `space_switched`) unless `focus: true` / `--focus` is explicitly requested.
 - Prefer versioned refs (`s<id>:@e<N>`), incremental diffs (`--since latest`), and check `verification_status` (`verified`, `delivered`, `refused`, `unverifiable`, `suspected_noop`).
+- Pass `--session-id` (MCP: `session_id`) for concurrent multi-agent isolation (snapshots, billing, cursor, and Mini PiP previews).
+- Configure multi-agent Mini PiP layout/size live via `cux config --pip-layout <stacked|tabbed|grid2x2> --pip-width <220..480>`, and move/resize windows in background via `cux apps --app <name> --x <n> --y <n> [--width <n> --height <n>]`.
 - Chromium 144+ `DevToolsActivePort` / legacy CDP requires `cux browser grant --ttl 30m` (revoke with `cux browser revoke`); carry `nav_epoch` on browser actions.
-- `cux_batch` preflights every step before side effects, circuit-breaks on failure/refusal/modal/window switch/`stop_on_noop`, and appends a single trailing incremental diff.
+- `cux_batch` preflights every step before side effects, skips intermediate AX diffs when `trailing_diff: true` and `stop_on_noop: false`, circuit-breaks on failure/refusal/modal/window switch/`stop_on_noop`, and appends a single trailing incremental diff.
 
 ## WeChat Contact Search
 

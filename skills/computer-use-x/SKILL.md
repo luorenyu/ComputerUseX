@@ -9,7 +9,7 @@ description: "Controls macOS GUI applications and desktop interfaces using Tri-M
 
 ## Core Workflow: Observe -> Act -> Verify -> Finish Bill
 
-Always follow the **Snapshot (`@e1`) -> Action -> Verify -> Finish Bill** loop, and pass `--agent` and `--model` (e.g. `--agent "Antigravity" --model "Gemini 4 Argon Medium"`) on your first command so ComputerUseX displays your exact Agent & LLM Model in real time:
+Always follow the **Snapshot (`@e1`) -> Action -> Verify -> Finish Bill** loop, and pass `--agent` and `--model` (plus `--session-id` when multiple agents run concurrently) so ComputerUseX tracks each session independently without splitting bills or stealing focus:
 
 1. **Capture Tri-Modal Background Snapshot (with Agent & Model self-reporting)**:
    ```bash
@@ -36,11 +36,25 @@ Always follow the **Snapshot (`@e1`) -> Action -> Verify -> Finish Bill** loop, 
    ```
    This closes the bottom-right Mini PiP preview window and records the complete session bill (showing Total Task Duration + ComputerUse Tool Execution Duration, Token usage, and USD/CNY cost).
 
+## Multi-Agent Concurrency & Configurable Mini PiP
+- **Session Isolation**: Pass `--session-id <id>` (MCP: `session_id`) or set `CUX_SESSION_ID` when running multiple agents concurrently. Distinct background target windows execute in parallel while snapshots (`@eN`), virtual cursor, telemetry, focus tracing, billing, and Mini PiP previews remain isolated per session. Closing one agent with `cux bill --finish` only closes that agent's bill and PiP preview.
+- **Agent Normalization**: `dsh` and `dsh-mcp-client` normalize to `dsh` across `cux_batch` steps so mixed CLI/MCP workflows share one bill; unknown agents never inherit another agent's sticky model (such as `"Gemini 4 Argon Medium"`).
+- **PiP Layouts & Sizing**: Switch live between `stacked`, `tabbed`, and `grid2x2` layouts and adjust single-window width (`220`–`480` pt) in the Dashboard UI or via CLI:
+  ```bash
+  cux config --pip-layout grid2x2 --pip-width 360
+  cux config --pip-layout stacked --pip-width 300
+  ```
+- **Background Window Move/Resize**: Move or resize without stealing focus using partial or full geometry flags:
+  ```bash
+  cux apps --app Calculator --x 24 --y 80
+  cux apps --app "Google Chrome" --width 1200 --height 800
+  ```
+
 ## Safety & Zero-Focus Guardrails
-- **Refuse Rather Than Steal**: Actions default to background-only delivery and return structured `refusal_code` (`background_unavailable`, `target_occluded`, `window_scope_unproven`, `focus_required`, `stale_snapshot`, `confirmation_required`, `browser_auth_required`, `browser_grant_expired`, `nav_epoch_mismatch`, `batch_preflight_failed`, `batch_circuit_broken`) instead of clicking through foreground windows or stealing focus. Pass `focus: true` (`--focus`) only when explicitly safe and intended.
+- **Refuse Rather Than Steal**: Actions default to background-only delivery and return structured `refusal_code` (`background_unavailable`, `target_occluded`, `window_scope_unproven`, `focus_required`, `stale_snapshot`, `confirmation_required`, `browser_auth_required`, `browser_grant_expired`, `nav_epoch_mismatch`, `batch_preflight_failed`, `batch_circuit_broken`) with inline focus receipt fields (`frontmost_app_before`, `frontmost_app_after`, `focus_stolen`, `space_switched`) instead of clicking through foreground windows or stealing focus. Pass `focus: true` (`--focus`) only when explicitly safe and intended.
 - **Versioned Refs & Verification**: Prefer `s<id>:@e<N>` refs (or `snapshot_id`), incremental diffs (`--since latest` / `since`), and inspect `verification_status` (`verified`, `delivered`, `refused`, `unverifiable`, `suspected_noop`).
 - **Browser TTL Grants & `nav_epoch`**: Chromium 144+ `DevToolsActivePort` and legacy CDP require an active grant (`cux browser grant --ttl 30m`, revoke via `cux browser revoke`). Pass `nav_epoch` on browser mutations to reject navigation races (`nav_epoch_mismatch`).
-- **Batch Safety**: `cux_batch` runs whole-batch preflight before executing any step, trips a circuit breaker on failure/refusal/modal/window switch/optional `stop_on_noop`, and returns one trailing incremental diff.
+- **Batch Safety**: `cux_batch` runs whole-batch preflight before executing any step, skips redundant intermediate full-tree AX diffs when `trailing_diff: true` and `stop_on_noop: false`, trips a circuit breaker on failure/refusal/modal/window switch/optional `stop_on_noop`, and returns one trailing incremental diff.
 - **Never Steal Foreground Focus**: NEVER run bare `open <folder>`, `open -R <file>`, `open -a Finder`, or `osascript -e 'tell application ... to activate'` in shell while the user is working — macOS Finder ignores `-g` on folder paths and pulls Finder in front of the user's active window.
 - **Headless Icon/Bundle Inspection First**: When checking `.app` icons, custom `Icon\r` resources, `.icns`, or `Info.plist`, prefer headless CLI (`sips`, `plutil`, `mdls`, `qlmanage -t`) over opening GUI folder windows. If a Finder window is truly required, use `cux apps --app Finder --path "<folder>"` (or MCP `cux_apps(app: "Finder", path: "<folder>")`) so ComputerUseX keeps Finder tucked behind the user's foreground window.
 - **Kill Switch (`Option + Escape`)**: Immediately aborts any running agent action. Reset with `cux reset`.
