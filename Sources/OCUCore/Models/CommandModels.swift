@@ -63,6 +63,10 @@ public struct RefusalDetails: Codable, Equatable, Sendable {
     public var expectedSnapshotId: String?
     public var currentNavEpoch: Int?
     public var expectedNavEpoch: Int?
+    public var frontmostAppBefore: String?
+    public var frontmostAppAfter: String?
+    public var focusStolen: Bool?
+    public var spaceSwitched: Bool?
 
     enum CodingKeys: String, CodingKey {
         case refusalCode = "refusal_code"
@@ -76,6 +80,10 @@ public struct RefusalDetails: Codable, Equatable, Sendable {
         case expectedSnapshotId = "expected_snapshot_id"
         case currentNavEpoch = "current_nav_epoch"
         case expectedNavEpoch = "expected_nav_epoch"
+        case frontmostAppBefore = "frontmost_app_before"
+        case frontmostAppAfter = "frontmost_app_after"
+        case focusStolen = "focus_stolen"
+        case spaceSwitched = "space_switched"
     }
 
     public init(
@@ -89,7 +97,11 @@ public struct RefusalDetails: Codable, Equatable, Sendable {
         snapshotId: String? = nil,
         expectedSnapshotId: String? = nil,
         currentNavEpoch: Int? = nil,
-        expectedNavEpoch: Int? = nil
+        expectedNavEpoch: Int? = nil,
+        frontmostAppBefore: String? = nil,
+        frontmostAppAfter: String? = nil,
+        focusStolen: Bool? = nil,
+        spaceSwitched: Bool? = nil
     ) {
         self.refusalCode = refusalCode
         self.reason = reason
@@ -102,6 +114,10 @@ public struct RefusalDetails: Codable, Equatable, Sendable {
         self.expectedSnapshotId = expectedSnapshotId
         self.currentNavEpoch = currentNavEpoch
         self.expectedNavEpoch = expectedNavEpoch
+        self.frontmostAppBefore = frontmostAppBefore
+        self.frontmostAppAfter = frontmostAppAfter
+        self.focusStolen = focusStolen
+        self.spaceSwitched = spaceSwitched
     }
 }
 
@@ -173,6 +189,24 @@ public struct PermissionStatus: Codable, Equatable, Sendable {
     public var killSwitchTripped: Bool
     public var screenLocked: Bool?
     public var activeOperator: AgentOperatorIdentity?
+    public var pipLayoutMode: PiPLayoutMode?
+    public var pipWindowWidth: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case accessibilityGranted
+        case screenRecordingGranted
+        case daemonConnected
+        case socketPath
+        case activeApp
+        case mouseLocation
+        case screenBounds
+        case scaleFactor
+        case killSwitchTripped
+        case screenLocked
+        case activeOperator
+        case pipLayoutMode = "pip_layout_mode"
+        case pipWindowWidth = "pip_window_width"
+    }
 
     public init(
         accessibilityGranted: Bool,
@@ -185,7 +219,9 @@ public struct PermissionStatus: Codable, Equatable, Sendable {
         scaleFactor: Double,
         killSwitchTripped: Bool,
         screenLocked: Bool? = nil,
-        activeOperator: AgentOperatorIdentity? = nil
+        activeOperator: AgentOperatorIdentity? = nil,
+        pipLayoutMode: PiPLayoutMode? = nil,
+        pipWindowWidth: Double? = nil
     ) {
         self.accessibilityGranted = accessibilityGranted
         self.screenRecordingGranted = screenRecordingGranted
@@ -198,10 +234,12 @@ public struct PermissionStatus: Codable, Equatable, Sendable {
         self.killSwitchTripped = killSwitchTripped
         self.screenLocked = screenLocked
         self.activeOperator = activeOperator
+        self.pipLayoutMode = pipLayoutMode
+        self.pipWindowWidth = pipWindowWidth
     }
 }
 
-public enum HUDAnimationEvent: Codable, Equatable, Sendable {
+public indirect enum HUDAnimationEvent: Codable, Equatable, Sendable {
     case setActiveGlow(Bool)
     case statusPill(title: String, subtitle: String?)
     case pointerTrail(points: [ScreenPoint])
@@ -237,6 +275,8 @@ public enum HUDAnimationEvent: Codable, Equatable, Sendable {
     case pipTargetWindow(pid: Int32, windowID: UInt32, appName: String, windowTitle: String?, windowBounds: ScreenRect)
     case operatorStatus(agentName: String, modelName: String, currentAction: String, actionCount: Int, totalTokens: Int, costUSD: Double)
     case sessionBillCompleted(UsageSessionBill)
+    case scoped(sessionKey: String, event: HUDAnimationEvent)
+    case pipConfigChanged(layoutMode: PiPLayoutMode, windowWidth: Double)
     case clear
 }
 
@@ -253,6 +293,10 @@ public struct ActionOutcome: Codable, Equatable, Sendable {
     public var refusal: RefusalDetails?
     public var snapshotId: String?
     public var navEpoch: Int?
+    public var frontmostAppBefore: String?
+    public var frontmostAppAfter: String?
+    public var focusStolen: Bool?
+    public var spaceSwitched: Bool?
 
     enum CodingKeys: String, CodingKey {
         case success
@@ -267,6 +311,10 @@ public struct ActionOutcome: Codable, Equatable, Sendable {
         case refusal
         case snapshotId = "snapshot_id"
         case navEpoch = "nav_epoch"
+        case frontmostAppBefore = "frontmost_app_before"
+        case frontmostAppAfter = "frontmost_app_after"
+        case focusStolen = "focus_stolen"
+        case spaceSwitched = "space_switched"
     }
 
     public init(
@@ -281,7 +329,11 @@ public struct ActionOutcome: Codable, Equatable, Sendable {
         refusalCode: RefusalCode? = nil,
         refusal: RefusalDetails? = nil,
         snapshotId: String? = nil,
-        navEpoch: Int? = nil
+        navEpoch: Int? = nil,
+        frontmostAppBefore: String? = nil,
+        frontmostAppAfter: String? = nil,
+        focusStolen: Bool? = nil,
+        spaceSwitched: Bool? = nil
     ) {
         self.success = success
         self.action = action
@@ -295,6 +347,10 @@ public struct ActionOutcome: Codable, Equatable, Sendable {
         self.refusal = refusal
         self.snapshotId = snapshotId
         self.navEpoch = navEpoch
+        self.frontmostAppBefore = frontmostAppBefore
+        self.frontmostAppAfter = frontmostAppAfter
+        self.focusStolen = focusStolen
+        self.spaceSwitched = spaceSwitched
     }
 }
 
@@ -356,6 +412,11 @@ public struct IPCRequest: Codable, Sendable {
     public var outputPath: String?
     public var agentName: String?
     public var modelName: String?
+    public var sessionId: String?
+    public var clientPid: Int32?
+    public var skipPostActionDiff: Bool?
+    public var pipLayoutMode: PiPLayoutMode?
+    public var pipWindowWidth: Double?
     public var hudEvent: HUDAnimationEvent?
     public var steps: [IPCRequest]?
 
@@ -406,6 +467,11 @@ public struct IPCRequest: Codable, Sendable {
         outputPath: String? = nil,
         agentName: String? = nil,
         modelName: String? = nil,
+        sessionId: String? = nil,
+        clientPid: Int32? = nil,
+        skipPostActionDiff: Bool? = nil,
+        pipLayoutMode: PiPLayoutMode? = nil,
+        pipWindowWidth: Double? = nil,
         hudEvent: HUDAnimationEvent? = nil,
         steps: [IPCRequest]? = nil
     ) {
@@ -455,6 +521,11 @@ public struct IPCRequest: Codable, Sendable {
         self.outputPath = outputPath
         self.agentName = agentName
         self.modelName = modelName
+        self.sessionId = sessionId
+        self.clientPid = clientPid
+        self.skipPostActionDiff = skipPostActionDiff
+        self.pipLayoutMode = pipLayoutMode
+        self.pipWindowWidth = pipWindowWidth
         self.hudEvent = hudEvent
         self.steps = steps
     }
@@ -477,6 +548,7 @@ public struct IPCResponse: Codable, Sendable {
     public var navEpoch: Int?
     public var insights: UIOptimizationReport?
     public var streaming: StreamingSessionStatus?
+    public var config: OCUSecurityConfig?
     public var refusal: RefusalDetails?
     public var error: OCUError?
 
@@ -497,6 +569,7 @@ public struct IPCResponse: Codable, Sendable {
         navEpoch: Int? = nil,
         insights: UIOptimizationReport? = nil,
         streaming: StreamingSessionStatus? = nil,
+        config: OCUSecurityConfig? = nil,
         refusal: RefusalDetails? = nil,
         error: OCUError? = nil
     ) {
@@ -516,6 +589,7 @@ public struct IPCResponse: Codable, Sendable {
         self.navEpoch = navEpoch
         self.insights = insights
         self.streaming = streaming
+        self.config = config
         self.refusal = refusal ?? error?.refusal
         self.error = error
     }

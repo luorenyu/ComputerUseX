@@ -41,17 +41,19 @@ private struct PersistedSnapshotHistory: Codable {
 
 public final class ElementSnapshotStore: @unchecked Sendable {
     public static let shared = ElementSnapshotStore()
-    public static let maxHistoryCount = 20
+    public static let maxHistoryCount = 40
 
     private let lock = NSLock()
     private let customStorageDirectory: URL?
     private var latestSnapshot: SnapshotResult?
+    private var latestSnapshotBySession: [String: SnapshotResult] = [:]
     private var snapshotsByPid: [Int32: SnapshotResult] = [:]
     private var snapshotHistory: [SnapshotResult] = []
     private var nextSnapshotSeq: Int = 1
     private var lastImageHash: UInt64 = 0
     private var lastImageSnapshotId: String? = nil
     private var lastImagePid: Int32 = 0
+    private var lastImageStateBySession: [String: (hash: UInt64, snapshotId: String, pid: Int32)] = [:]
     private var lastMetrics: PerceptionMetrics? = nil
 
     /// Optional injectable window-state inspector for unit tests verifying `stale_snapshot` on closed/switched windows.
@@ -104,12 +106,14 @@ public final class ElementSnapshotStore: @unchecked Sendable {
     public func resetForTesting() {
         lock.lock()
         latestSnapshot = nil
+        latestSnapshotBySession.removeAll()
         snapshotsByPid.removeAll()
         snapshotHistory.removeAll()
         nextSnapshotSeq = 1
         lastImageHash = 0
         lastImageSnapshotId = nil
         lastImagePid = 0
+        lastImageStateBySession.removeAll()
         lastMetrics = nil
         liveWindowInspector = nil
         lock.unlock()
@@ -324,17 +328,22 @@ public final class ElementSnapshotStore: @unchecked Sendable {
             let dHash = ImagePerceptualHasher.computeDHash(img)
             computedHashHex = ImagePerceptualHasher.formatHex(dHash)
 
+            let effectiveSession = ExecutionSessionContext.currentSessionKey
             lock.lock()
-            let prevHash = lastImageHash
-            let prevId = lastImageSnapshotId
-            let prevPid = lastImagePid
-            if dedupImage && prevPid == axScan.pid && prevId != nil && ImagePerceptualHasher.areVisuallyEquivalent(dHash, prevHash) {
+            let prevState: (hash: UInt64, snapshotId: String?, pid: Int32) = effectiveSession
+                .flatMap { lastImageStateBySession[$0] }
+                .map { (hash: $0.hash, snapshotId: $0.snapshotId, pid: $0.pid) }
+                ?? (hash: lastImageHash, snapshotId: lastImageSnapshotId, pid: lastImagePid)
+            if dedupImage && prevState.pid == axScan.pid && prevState.snapshotId != nil && ImagePerceptualHasher.areVisuallyEquivalent(dHash, prevState.hash) {
                 isDeduplicated = true
-                unchangedSinceId = prevId
+                unchangedSinceId = prevState.snapshotId
             } else {
                 lastImageHash = dHash
                 lastImageSnapshotId = newSnapshotId
                 lastImagePid = axScan.pid
+                if let sk = effectiveSession, !sk.isEmpty {
+                    lastImageStateBySession[sk] = (dHash, newSnapshotId, axScan.pid)
+                }
             }
             lock.unlock()
 
@@ -424,12 +433,16 @@ public final class ElementSnapshotStore: @unchecked Sendable {
         return snapshot
     }
 
-    public func saveSnapshot(_ snapshot: SnapshotResult) {
+    public func saveSnapshot(_ snapshot: SnapshotResult, sessionKey: String? = nil) {
         var diskCopy = snapshot
         diskCopy.imageBase64 = nil
+        let effectiveSession = sessionKey ?? ExecutionSessionContext.currentSessionKey
 
         lock.lock()
         latestSnapshot = snapshot
+        if let sk = effectiveSession, !sk.isEmpty {
+            latestSnapshotBySession[sk] = snapshot
+        }
         if snapshot.activePid > 0 {
             snapshotsByPid[snapshot.activePid] = snapshot
         }
@@ -637,8 +650,13 @@ public final class ElementSnapshotStore: @unchecked Sendable {
         return lastMetrics
     }
 
-    public func currentSnapshot() -> SnapshotResult? {
+    public func currentSnapshot(forSession sessionKey: String? = nil) -> SnapshotResult? {
+        let effectiveSession = sessionKey ?? ExecutionSessionContext.currentSessionKey
         lock.lock()
+        if let sk = effectiveSession, !sk.isEmpty, let sessionSnap = latestSnapshotBySession[sk] {
+            lock.unlock()
+            return sessionSnap
+        }
         if let snap = latestSnapshot {
             lock.unlock()
             return snap
@@ -647,6 +665,9 @@ public final class ElementSnapshotStore: @unchecked Sendable {
         loadFromDiskIfNeeded()
         lock.lock()
         defer { lock.unlock() }
+        if let sk = effectiveSession, !sk.isEmpty, let sessionSnap = latestSnapshotBySession[sk] {
+            return sessionSnap
+        }
         return latestSnapshot
     }
 
@@ -836,8 +857,10 @@ public final class ElementSnapshotStore: @unchecked Sendable {
         expectedApp: String? = nil,
         expectedWindowID: UInt32? = nil,
         maxAgeSeconds: TimeInterval? = nil,
-        now: Date = Date()
+        now: Date = Date(),
+        sessionKey: String? = nil
     ) throws -> (element: UIElementRef, snapshot: SnapshotResult) {
+        let effectiveSession = sessionKey ?? ExecutionSessionContext.currentSessionKey
         let parsed = try Self.parseElementReference(target, explicitSnapshotId: expectedSnapshotId)
         guard !parsed.raw.isEmpty else {
             throw OCUError(
@@ -849,7 +872,7 @@ public final class ElementSnapshotStore: @unchecked Sendable {
 
         if let snapId = parsed.snapshotId {
             guard let targetSnap = snapshot(byId: snapId) else {
-                let latestId = currentSnapshot()?.snapshotId
+                let latestId = currentSnapshot(forSession: effectiveSession)?.snapshotId
                 let refusal = RefusalDetails(
                     refusalCode: .staleSnapshot,
                     reason: "Snapshot '\(snapId)' does not exist or has been evicted from history.",
@@ -888,8 +911,8 @@ public final class ElementSnapshotStore: @unchecked Sendable {
             )
         }
 
-        // Backward-compatible bare `@eN` resolution: binds to the current snapshot and verifies TTL + window scope.
-        if parsed.isElementRef, let snapshot = currentSnapshot() {
+        // Backward-compatible bare `@eN` resolution: binds to the current session's latest snapshot and verifies TTL + window scope.
+        if parsed.isElementRef, let snapshot = currentSnapshot(forSession: effectiveSession) {
             try validateSnapshotFreshnessAndScope(
                 snapshot,
                 requestedSnapshotId: nil,
@@ -909,7 +932,7 @@ public final class ElementSnapshotStore: @unchecked Sendable {
         }
 
         // Non-`@eN` label lookup or no existing snapshot: preserve existing search + fresh capture fallback.
-        if let snapshot = currentSnapshot() {
+        if let snapshot = currentSnapshot(forSession: effectiveSession) {
             let lowerQuery = parsed.raw.lowercased()
             if let exactLabel = snapshot.elements.first(where: { $0.label.lowercased() == lowerQuery }) {
                 try validateSnapshotFreshnessAndScope(
@@ -952,8 +975,8 @@ public final class ElementSnapshotStore: @unchecked Sendable {
         )
     }
 
-    public func resolveTarget(_ target: String, expectedSnapshotId: String? = nil) throws -> UIElementRef {
-        try resolveValidatedTarget(target, expectedSnapshotId: expectedSnapshotId).element
+    public func resolveTarget(_ target: String, expectedSnapshotId: String? = nil, sessionKey: String? = nil) throws -> UIElementRef {
+        try resolveValidatedTarget(target, expectedSnapshotId: expectedSnapshotId, sessionKey: sessionKey).element
     }
 
     /// Instant targeted element lookup (`ocu query`) without full screenshot encoding overhead.
@@ -1046,11 +1069,11 @@ public final class ElementSnapshotStore: @unchecked Sendable {
     }
 
     /// Computes both the compact post-action AX diff string and structured UI transition telemetry.
-    public func computePostActionDiffWithDetail(preferredPid: Int32? = nil) -> PostActionDiffResult? {
+    public func computePostActionDiffWithDetail(preferredPid: Int32? = nil, sessionKey: String? = nil) -> PostActionDiffResult? {
         guard AuditAndSecurityGuard.shared.loadConfig().autoPostActionDiff else {
             return nil
         }
-        let prevSnap = currentSnapshot()
+        let prevSnap = currentSnapshot(forSession: sessionKey)
         // DOM snapshots have no AX baseline to diff against; callers re-run `snapshot` to observe the page.
         if prevSnap?.domCount != nil { return nil }
         let targetAppName: String? = {

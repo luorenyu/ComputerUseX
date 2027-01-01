@@ -18,17 +18,50 @@ public struct SpaceFocusTraceEntry: Codable, Sendable {
     public var elapsedMs: Int
 }
 
+public struct FocusReceipt: Equatable, Sendable {
+    public var frontmostAppBefore: String
+    public var frontmostAppAfter: String
+    public var focusStolen: Bool
+    public var spaceSwitched: Bool
+    public var targetOnCurrentSpaceBefore: Bool?
+    public var targetOnCurrentSpaceAfter: Bool?
+    public var subSteps: [String]
+
+    public init(
+        frontmostAppBefore: String,
+        frontmostAppAfter: String,
+        focusStolen: Bool,
+        spaceSwitched: Bool,
+        targetOnCurrentSpaceBefore: Bool? = nil,
+        targetOnCurrentSpaceAfter: Bool? = nil,
+        subSteps: [String] = []
+    ) {
+        self.frontmostAppBefore = frontmostAppBefore
+        self.frontmostAppAfter = frontmostAppAfter
+        self.focusStolen = focusStolen
+        self.spaceSwitched = spaceSwitched
+        self.targetOnCurrentSpaceBefore = targetOnCurrentSpaceBefore
+        self.targetOnCurrentSpaceAfter = targetOnCurrentSpaceAfter
+        self.subSteps = subSteps
+    }
+}
+
 public final class SpaceFocusMonitor: @unchecked Sendable {
     public static let shared = SpaceFocusMonitor()
+
+    private struct CommandFocusContext {
+        let commandName: String
+        let startSnapshot: StateSnapshot
+        var subSteps: [String] = []
+        var spaceSwitched: Bool = false
+        var focusStolen: Bool = false
+    }
 
     private let lock = NSLock()
     private var spaceChangeCounter: Int = 0
     private var recentActivations: [(timestamp: Date, appName: String, pid: Int32)] = []
-    private var activeCommandName: String = "direct"
-    private var activeCommandStartSnapshot: StateSnapshot? = nil
-    private var activeSubSteps: [String] = []
-    private var activeCommandSpaceSwitched: Bool = false
-    private var activeCommandFocusStolen: Bool = false
+    private var activeContexts: [UUID: CommandFocusContext] = [:]
+    private var lastFallbackContextId: UUID? = nil
 
     public struct StateSnapshot: Sendable {
         public let frontmostPid: Int32
@@ -54,8 +87,10 @@ public final class SpaceFocusMonitor: @unchecked Sendable {
             guard let self else { return }
             self.lock.lock()
             self.spaceChangeCounter += 1
-            self.activeCommandSpaceSwitched = true
-            self.activeSubSteps.append("⚠️NSWorkspace.activeSpaceDidChangeNotification")
+            for id in self.activeContexts.keys {
+                self.activeContexts[id]?.spaceSwitched = true
+                self.activeContexts[id]?.subSteps.append("⚠️NSWorkspace.activeSpaceDidChangeNotification")
+            }
             self.lock.unlock()
         }
         nc.addObserver(
@@ -72,9 +107,13 @@ public final class SpaceFocusMonitor: @unchecked Sendable {
             if self.recentActivations.count > 50 {
                 self.recentActivations.removeFirst(self.recentActivations.count - 50)
             }
-            if let startSnap = self.activeCommandStartSnapshot, pid != 0, pid != startSnap.frontmostPid {
-                self.activeCommandFocusStolen = true
-                self.activeSubSteps.append("⚠️AppActivated(\(name)#\(pid))")
+            if pid != 0 {
+                for id in self.activeContexts.keys {
+                    if let startSnap = self.activeContexts[id]?.startSnapshot, pid != startSnap.frontmostPid {
+                        self.activeContexts[id]?.focusStolen = true
+                        self.activeContexts[id]?.subSteps.append("⚠️AppActivated(\(name)#\(pid))")
+                    }
+                }
             }
             self.lock.unlock()
         }
@@ -141,15 +180,38 @@ public final class SpaceFocusMonitor: @unchecked Sendable {
         )
     }
 
-    public func beginCommand(_ command: String, targetPid: Int32? = nil, targetWindowID: UInt32? = nil) {
+    @discardableResult
+    public func beginCommandContext(_ command: String, targetPid: Int32? = nil, targetWindowID: UInt32? = nil) -> UUID {
         let snap = captureSnapshot(targetPid: targetPid, targetWindowID: targetWindowID)
+        let token = UUID()
         lock.lock()
-        activeCommandName = command
-        activeCommandStartSnapshot = snap
-        activeSubSteps = []
-        activeCommandSpaceSwitched = false
-        activeCommandFocusStolen = false
+        activeContexts[token] = CommandFocusContext(commandName: command, startSnapshot: snap)
+        lastFallbackContextId = token
         lock.unlock()
+        return token
+    }
+
+    public func endCommandContext(_ token: UUID) {
+        lock.lock()
+        activeContexts.removeValue(forKey: token)
+        if lastFallbackContextId == token {
+            lastFallbackContextId = nil
+        }
+        lock.unlock()
+    }
+
+    public func beginCommand(_ command: String, targetPid: Int32? = nil, targetWindowID: UInt32? = nil) {
+        _ = beginCommandContext(command, targetPid: targetPid, targetWindowID: targetWindowID)
+    }
+
+    private func activeTokenLocked() -> UUID? {
+        if let current = ExecutionSessionContext.currentFocusToken, activeContexts[current] != nil {
+            return current
+        }
+        if let fallback = lastFallbackContextId, activeContexts[fallback] != nil {
+            return fallback
+        }
+        return nil
     }
 
     @discardableResult
@@ -171,21 +233,24 @@ public final class SpaceFocusMonitor: @unchecked Sendable {
         let focusStolen = (before.frontmostPid != after.frontmostPid)
 
         lock.lock()
-        let cmd = activeCommandName
+        let token = activeTokenLocked()
+        let cmd = token.flatMap { activeContexts[$0]?.commandName } ?? "direct"
         var stepTag = "\(subStep)(\(ms)ms"
         if let onSpace = before.targetOnCurrentSpace {
             stepTag += onSpace ? ",sameSpace" : ",crossSpace"
         }
         if spaceSwitched {
             stepTag += ",⚠️SPACE_SWITCH"
-            activeCommandSpaceSwitched = true
+            if let token { activeContexts[token]?.spaceSwitched = true }
         }
         if focusStolen {
             stepTag += ",⚠️FOCUS_STOLEN:\(before.frontmostAppName)->\(after.frontmostAppName)"
-            activeCommandFocusStolen = true
+            if let token { activeContexts[token]?.focusStolen = true }
         }
         stepTag += ")"
-        activeSubSteps.append(stepTag)
+        if let token {
+            activeContexts[token]?.subSteps.append(stepTag)
+        }
         lock.unlock()
 
         let entry = SpaceFocusTraceEntry(
@@ -209,40 +274,63 @@ public final class SpaceFocusMonitor: @unchecked Sendable {
 
     public func recordSubStepMarker(_ marker: String) {
         lock.lock()
-        activeSubSteps.append(marker)
+        if let token = activeTokenLocked() {
+            activeContexts[token]?.subSteps.append(marker)
+        }
         lock.unlock()
+    }
+
+    public func captureReceipt(
+        for token: UUID? = nil,
+        targetPid: Int32? = nil,
+        targetWindowID: UInt32? = nil
+    ) -> FocusReceipt {
+        let sessionSnap = ElementSnapshotStore.shared.currentSnapshot()
+        let endSnap = captureSnapshot(
+            targetPid: targetPid ?? sessionSnap?.activePid,
+            targetWindowID: targetWindowID ?? sessionSnap?.windowID
+        )
+        lock.lock()
+        let resolvedToken = token ?? activeTokenLocked()
+        let ctx = resolvedToken.flatMap { activeContexts[$0] }
+        lock.unlock()
+
+        let startSnap = ctx?.startSnapshot ?? endSnap
+        let didSwitchSpace = (ctx?.spaceSwitched ?? false) || (endSnap.spaceChangeCounter > startSnap.spaceChangeCounter)
+        let didStealFocus = (ctx?.focusStolen ?? false) || (startSnap.frontmostPid != endSnap.frontmostPid)
+
+        return FocusReceipt(
+            frontmostAppBefore: startSnap.frontmostAppName,
+            frontmostAppAfter: endSnap.frontmostAppName,
+            focusStolen: didStealFocus,
+            spaceSwitched: didSwitchSpace,
+            targetOnCurrentSpaceBefore: startSnap.targetOnCurrentSpace ?? endSnap.targetOnCurrentSpace,
+            targetOnCurrentSpaceAfter: endSnap.targetOnCurrentSpace,
+            subSteps: ctx?.subSteps ?? []
+        )
     }
 
     public func enrichAuditRecord(_ record: inout AuditRecord) {
-        let endSnap = captureSnapshot(
-            targetPid: ElementSnapshotStore.shared.currentSnapshot()?.activePid,
-            targetWindowID: record.windowID ?? ElementSnapshotStore.shared.currentSnapshot()?.windowID
-        )
-        lock.lock()
-        let startSnap = activeCommandStartSnapshot ?? endSnap
-        let steps = activeSubSteps
-        let cmdSpaceSwitched = activeCommandSpaceSwitched
-        let cmdFocusStolen = activeCommandFocusStolen
-        lock.unlock()
-
-        let didSwitchSpace = cmdSpaceSwitched || (endSnap.spaceChangeCounter > startSnap.spaceChangeCounter)
-        let didStealFocus = cmdFocusStolen || (startSnap.frontmostPid != endSnap.frontmostPid)
-
-        record.frontmostAppBefore = startSnap.frontmostAppName
-        record.frontmostAppAfter = endSnap.frontmostAppName
-        record.targetOnCurrentSpaceBefore = startSnap.targetOnCurrentSpace ?? endSnap.targetOnCurrentSpace
-        record.targetOnCurrentSpaceAfter = endSnap.targetOnCurrentSpace
-        record.spaceSwitched = didSwitchSpace
-        record.focusStolen = didStealFocus
-        if !steps.isEmpty {
-            record.subSteps = steps
+        let receipt = captureReceipt(targetWindowID: record.windowID)
+        record.frontmostAppBefore = receipt.frontmostAppBefore
+        record.frontmostAppAfter = receipt.frontmostAppAfter
+        record.targetOnCurrentSpaceBefore = receipt.targetOnCurrentSpaceBefore
+        record.targetOnCurrentSpaceAfter = receipt.targetOnCurrentSpaceAfter
+        record.spaceSwitched = receipt.spaceSwitched
+        record.focusStolen = receipt.focusStolen
+        if !receipt.subSteps.isEmpty {
+            record.subSteps = receipt.subSteps
         }
     }
 
-    public func currentCommandFlags() -> (spaceSwitched: Bool, focusStolen: Bool) {
+    public func currentCommandFlags(for token: UUID? = nil) -> (spaceSwitched: Bool, focusStolen: Bool) {
         lock.lock()
         defer { lock.unlock() }
-        return (activeCommandSpaceSwitched, activeCommandFocusStolen)
+        let resolvedToken = token ?? activeTokenLocked()
+        guard let ctx = resolvedToken.flatMap({ activeContexts[$0] }) else {
+            return (false, false)
+        }
+        return (ctx.spaceSwitched, ctx.focusStolen)
     }
 
     private func appendTraceEntry(_ entry: SpaceFocusTraceEntry) {
@@ -322,12 +410,47 @@ public struct AuditRecord: Codable, Sendable {
     }
 }
 
-public struct OCUSecurityConfig: Codable, Sendable {
+public enum PiPLayoutMode: String, Codable, CaseIterable, Equatable, Sendable, Identifiable {
+    case stacked = "stacked"
+    case tabbed = "tabbed"
+    case grid2x2 = "grid2x2"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .stacked: return "纵向堆叠"
+        case .tabbed: return "标签切换"
+        case .grid2x2: return "四宫格"
+        }
+    }
+
+    public static func parse(_ raw: String) -> PiPLayoutMode? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "stacked", "stack": return .stacked
+        case "tabbed", "tab", "tabs": return .tabbed
+        case "grid2x2", "grid", "2x2", "grid2×2": return .grid2x2
+        default: return nil
+        }
+    }
+}
+
+public struct OCUSecurityConfig: Codable, Equatable, Sendable {
     public var allowedApps: [String]
     public var blockedApps: [String]
     public var auditLoggingEnabled: Bool
     public var autoPostActionDiff: Bool
     public var interactiveAppConsent: Bool
+    public var pipLayoutMode: PiPLayoutMode
+    public var pipWindowWidth: Double
+
+    public static let defaultPiPWindowWidth: Double = 300.0
+    public static let minPiPWindowWidth: Double = 220.0
+    public static let maxPiPWindowWidth: Double = 480.0
+
+    public static func clampPiPWindowWidth(_ value: Double) -> Double {
+        max(minPiPWindowWidth, min(maxPiPWindowWidth, value)).rounded()
+    }
 
     public static let defaultAllowedApps: [String] = [
         "WeChat",
@@ -348,18 +471,44 @@ public struct OCUSecurityConfig: Codable, Sendable {
         "密码"
     ]
 
+    enum CodingKeys: String, CodingKey {
+        case allowedApps
+        case blockedApps
+        case auditLoggingEnabled
+        case autoPostActionDiff
+        case interactiveAppConsent
+        case pipLayoutMode = "pip_layout_mode"
+        case pipWindowWidth = "pip_window_width"
+    }
+
     public init(
         allowedApps: [String] = Self.defaultAllowedApps,
         blockedApps: [String] = Self.defaultBlockedApps,
         auditLoggingEnabled: Bool = true,
         autoPostActionDiff: Bool = true,
-        interactiveAppConsent: Bool = false
+        interactiveAppConsent: Bool = false,
+        pipLayoutMode: PiPLayoutMode = .stacked,
+        pipWindowWidth: Double = Self.defaultPiPWindowWidth
     ) {
         self.allowedApps = allowedApps
         self.blockedApps = blockedApps
         self.auditLoggingEnabled = auditLoggingEnabled
         self.autoPostActionDiff = autoPostActionDiff
         self.interactiveAppConsent = interactiveAppConsent
+        self.pipLayoutMode = pipLayoutMode
+        self.pipWindowWidth = Self.clampPiPWindowWidth(pipWindowWidth)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        allowedApps = try container.decodeIfPresent([String].self, forKey: .allowedApps) ?? Self.defaultAllowedApps
+        blockedApps = try container.decodeIfPresent([String].self, forKey: .blockedApps) ?? Self.defaultBlockedApps
+        auditLoggingEnabled = try container.decodeIfPresent(Bool.self, forKey: .auditLoggingEnabled) ?? true
+        autoPostActionDiff = try container.decodeIfPresent(Bool.self, forKey: .autoPostActionDiff) ?? true
+        interactiveAppConsent = try container.decodeIfPresent(Bool.self, forKey: .interactiveAppConsent) ?? false
+        pipLayoutMode = try container.decodeIfPresent(PiPLayoutMode.self, forKey: .pipLayoutMode) ?? .stacked
+        let rawWidth = try container.decodeIfPresent(Double.self, forKey: .pipWindowWidth) ?? Self.defaultPiPWindowWidth
+        pipWindowWidth = Self.clampPiPWindowWidth(rawWidth)
     }
 }
 
@@ -367,13 +516,18 @@ public final class AuditAndSecurityGuard: @unchecked Sendable {
     public static let shared = AuditAndSecurityGuard()
 
     private let lock = NSLock()
+    private let baseDirectoryOverride: URL?
     private var cachedConfig: OCUSecurityConfig?
+    private var cachedConfigModDate: Date?
+    private var cachedConfigPath: String?
     private var sessionApprovedApps: Set<String> = []
     private var sessionDeniedApps: Set<String> = []
 
     public var baseDirectory: URL {
         let dir: URL
-        if let custom = ProcessInfo.processInfo.environment["CUX_HOME_DIR"], !custom.isEmpty {
+        if let override = baseDirectoryOverride {
+            dir = override
+        } else if let custom = ProcessInfo.processInfo.environment["CUX_HOME_DIR"], !custom.isEmpty {
             dir = URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true)
         } else {
             dir = FileManager.default.homeDirectoryForCurrentUser
@@ -391,25 +545,66 @@ public final class AuditAndSecurityGuard: @unchecked Sendable {
         baseDirectory.appendingPathComponent("audit.jsonl")
     }
 
-    private init() {}
+    public init(baseDirectory: URL? = nil) {
+        self.baseDirectoryOverride = baseDirectory
+    }
 
-    public func loadConfig() -> OCUSecurityConfig {
+    private func fileModificationDate(at url: URL) -> Date? {
+        try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date
+    }
+
+    public func loadConfig(reloadFromDisk: Bool = false) -> OCUSecurityConfig {
+        let cfgURL = configFileURL
+        let path = cfgURL.path
+        let diskModDate = fileModificationDate(at: cfgURL)
+
         lock.lock()
         defer { lock.unlock() }
-        if let cached = cachedConfig {
+        if !reloadFromDisk,
+           let cached = cachedConfig,
+           cachedConfigPath == path,
+           cachedConfigModDate == diskModDate {
             return cached
         }
-        if let data = try? Data(contentsOf: configFileURL),
+        if let data = try? Data(contentsOf: cfgURL),
            let decoded = try? JSONDecoder().decode(OCUSecurityConfig.self, from: data) {
             cachedConfig = decoded
+            cachedConfigPath = path
+            cachedConfigModDate = diskModDate
             return decoded
         }
         let defaultCfg = OCUSecurityConfig()
         cachedConfig = defaultCfg
-        if let encoded = try? JSONEncoder().encode(defaultCfg) {
-            try? encoded.write(to: configFileURL, options: .atomic)
+        cachedConfigPath = path
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let encoded = try? encoder.encode(defaultCfg) {
+            try? encoded.write(to: cfgURL, options: .atomic)
+            cachedConfigModDate = fileModificationDate(at: cfgURL)
         }
         return defaultCfg
+    }
+
+    @discardableResult
+    public func updatePiPSettings(
+        layoutMode: PiPLayoutMode? = nil,
+        windowWidth: Double? = nil,
+        emitHUD: Bool = true
+    ) -> OCUSecurityConfig {
+        var cfg = loadConfig(reloadFromDisk: true)
+        if let layoutMode {
+            cfg.pipLayoutMode = layoutMode
+        }
+        if let windowWidth {
+            cfg.pipWindowWidth = OCUSecurityConfig.clampPiPWindowWidth(windowWidth)
+        }
+        saveConfig(cfg)
+        if emitHUD {
+            KillSwitchMonitor.shared.emitHUDEvent(
+                .pipConfigChanged(layoutMode: cfg.pipLayoutMode, windowWidth: cfg.pipWindowWidth)
+            )
+        }
+        return cfg
     }
 
     /// Verifies that the target application is not on the sensitive credential/password manager blocklist
@@ -479,14 +674,21 @@ public final class AuditAndSecurityGuard: @unchecked Sendable {
     }
 
     public func saveConfig(_ config: OCUSecurityConfig) {
-        lock.lock()
-        cachedConfig = config
-        lock.unlock()
+        var sanitized = config
+        sanitized.pipWindowWidth = OCUSecurityConfig.clampPiPWindowWidth(config.pipWindowWidth)
+        let cfgURL = configFileURL
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(config) {
-            try? data.write(to: configFileURL, options: .atomic)
+        let encoded = try? encoder.encode(sanitized)
+
+        lock.lock()
+        if let data = encoded {
+            try? data.write(to: cfgURL, options: .atomic)
         }
+        cachedConfig = sanitized
+        cachedConfigPath = cfgURL.path
+        cachedConfigModDate = fileModificationDate(at: cfgURL)
+        lock.unlock()
     }
 
     public func updateAppPermission(appName: String, allow: Bool) -> ActionOutcome {

@@ -77,6 +77,7 @@ public struct UsageSessionBill: Codable, Equatable, Sendable, Identifiable {
     public var endTime: String
     public var agentName: String
     public var modelName: String
+    public var sessionKey: String?
     public var targetApps: [String]
     public var actionCount: Int
     public var totalDurationSeconds: Double
@@ -96,6 +97,7 @@ public struct UsageSessionBill: Codable, Equatable, Sendable, Identifiable {
         endTime: String,
         agentName: String,
         modelName: String,
+        sessionKey: String? = nil,
         targetApps: [String],
         actionCount: Int,
         totalDurationSeconds: Double,
@@ -114,6 +116,7 @@ public struct UsageSessionBill: Codable, Equatable, Sendable, Identifiable {
         self.endTime = endTime
         self.agentName = agentName
         self.modelName = modelName
+        self.sessionKey = sessionKey
         self.targetApps = targetApps
         self.actionCount = actionCount
         self.totalDurationSeconds = totalDurationSeconds
@@ -162,7 +165,7 @@ public struct UsageSessionBill: Codable, Equatable, Sendable, Identifiable {
         lines.append("╠══════════════════════════════════════════════════════════════════╣")
         lines.append("║ 账单编号 (Bill ID)   : #\(billId) (\(endTime))")
         lines.append("║ 操作主体 (Agent)     : 🤖 \(agentName)")
-        lines.append("║ 驱动模型 (Model)     : 🧠 \(modelName)")
+        lines.append("║ 驱动模型 (Model)     : 🧠 \(modelName.isEmpty ? "-" : modelName)")
         lines.append("║ 操控应用 (Apps)      : 🖥️ \(appsStr)")
         lines.append("║ 耗时统计 (Duration)  : ⏱️ \(formattedDurationSummary)")
         lines.append("║ Token 消耗明细       : 📊 共 \(totalTokens) Tokens")
@@ -174,79 +177,145 @@ public struct UsageSessionBill: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
-/// Automatically detects which AI Agent and LLM Model is invoking `ocu` and tracks real-time session usage bills.
+/// Automatically detects which AI Agent and LLM Model is invoking `cux` and tracks concurrent per-session usage bills.
 public final class SessionBillingManager: @unchecked Sendable {
     public static let shared = SessionBillingManager()
 
+    private struct ActiveBillingSession {
+        var sessionKey: String
+        var billId: String
+        var startDate: Date
+        var lastActivityDate: Date
+        var operatorIdentity: AgentOperatorIdentity
+        var targetApps: [String] = []
+        var steps: [UsageStepRecord] = []
+        var inputTokens: Int = 0
+        var outputTokens: Int = 0
+        var visionTokens: Int = 0
+        var savedTokens: Int = 0
+        var executionMs: Int = 0
+        var idleFinalizeWorkItem: DispatchWorkItem?
+    }
+
     private let lock = NSLock()
+    private let baseDirectoryOverride: URL?
     private var mcpClientName: String?
     private var mcpModelHint: String?
     private var lastExplicitAgent: String?
     private var lastExplicitModel: String?
+    private var lastModelByAgent: [String: String] = [:]
 
-    // Active session state
-    private var activeSessionId: String?
-    private var sessionStartDate: Date?
-    private var lastActivityDate: Date?
-    private var currentOperator: AgentOperatorIdentity = AgentOperatorIdentity(
-        agentName: "Antigravity",
-        modelName: "Gemini 4 Argon Medium"
-    )
-    private var activeTargetApps: [String] = []
-    private var activeSteps: [UsageStepRecord] = []
-    private var cumulativeInputTokens: Int = 0
-    private var cumulativeOutputTokens: Int = 0
-    private var cumulativeVisionTokens: Int = 0
-    private var cumulativeSavedTokens: Int = 0
-    private var cumulativeExecutionMs: Int = 0
-    private var idleFinalizeWorkItem: DispatchWorkItem?
+    // Multi-session active billing dictionary keyed by `sessionKey`
+    private var activeSessions: [String: ActiveBillingSession] = [:]
+    private var lastActiveSessionKey: String? = nil
 
     /// Idle window (seconds) after which an active sequence of ComputerUse commands is finalized into a complete bill.
     /// Set to 300s (5 minutes) so multi-turn Agent workflows (where the LLM reasons, renders flowcharts, or runs tools
     /// for 30–180s between GUI steps) stay in one continuous task session bill instead of fragmenting.
     public var sessionIdleTimeoutSeconds: TimeInterval = 300.0
 
+    private var effectiveBaseDirectory: URL {
+        if let override = baseDirectoryOverride {
+            try? FileManager.default.createDirectory(at: override, withIntermediateDirectories: true)
+            return override
+        }
+        return AuditAndSecurityGuard.shared.baseDirectory
+    }
+
     public var billsFileURL: URL {
-        AuditAndSecurityGuard.shared.baseDirectory.appendingPathComponent("bills.jsonl")
+        effectiveBaseDirectory.appendingPathComponent("bills.jsonl")
     }
 
     public var operatorStateFileURL: URL {
-        AuditAndSecurityGuard.shared.baseDirectory.appendingPathComponent("operator_context.json")
+        effectiveBaseDirectory.appendingPathComponent("operator_context.json")
     }
 
-    private init() {
+    public init(baseDirectory: URL? = nil) {
+        self.baseDirectoryOverride = baseDirectory
         loadPersistedOperatorContext()
+    }
+
+    public func resetForTesting() {
+        lock.lock()
+        for session in activeSessions.values {
+            session.idleFinalizeWorkItem?.cancel()
+        }
+        activeSessions.removeAll()
+        lastActiveSessionKey = nil
+        mcpClientName = nil
+        mcpModelHint = nil
+        lastExplicitAgent = nil
+        lastExplicitModel = nil
+        lastModelByAgent.removeAll()
+        lock.unlock()
+        try? FileManager.default.removeItem(at: billsFileURL)
+        try? FileManager.default.removeItem(at: operatorStateFileURL)
+    }
+
+    public func activeSessionKeys() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(activeSessions.keys).sorted()
+    }
+
+    public static func resolveSessionKey(for request: IPCRequest, resolvedAgentName: String? = nil) -> String {
+        if let sid = request.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+            return "sid:\(sid)"
+        }
+        let rawAgent = resolvedAgentName ?? request.agentName ?? "default"
+        let normAgent = normalizeAgentDisplayName(rawAgent).lowercased()
+        let safeAgent = normAgent.isEmpty ? "default" : normAgent
+        if let cpid = request.clientPid, cpid > 0 {
+            return "agent:\(safeAgent):pid:\(cpid)"
+        }
+        return "agent:\(safeAgent)"
     }
 
     private func loadPersistedOperatorContext() {
         guard let data = try? Data(contentsOf: operatorStateFileURL),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String] else {
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return
         }
-        if let a = dict["agentName"], !a.isEmpty {
-            lastExplicitAgent = a
+        if let a = root["agentName"] as? String, !a.isEmpty {
+            lastExplicitAgent = Self.normalizeAgentDisplayName(a)
         }
-        if let m = dict["modelName"], !m.isEmpty {
+        if let m = root["modelName"] as? String, !m.isEmpty {
             lastExplicitModel = m
         }
-        if let a = lastExplicitAgent, let m = lastExplicitModel {
-            currentOperator = AgentOperatorIdentity(agentName: a, modelName: m)
+        if let map = root["modelsByAgent"] as? [String: String] {
+            for (k, v) in map where !k.isEmpty && !v.isEmpty {
+                let norm = Self.normalizeAgentDisplayName(k)
+                if Self.isModelCompatibleWithAgent(model: v, agent: norm) {
+                    lastModelByAgent[norm] = v
+                }
+            }
+        } else if let a = lastExplicitAgent, let m = lastExplicitModel,
+                  Self.isModelCompatibleWithAgent(model: m, agent: a) {
+            lastModelByAgent[a] = m
         }
     }
 
     private func savePersistedOperatorContext(agent: String?, model: String?) {
-        var dict: [String: String] = [:]
+        var root: [String: Any] = [:]
         if let data = try? Data(contentsOf: operatorStateFileURL),
-           let existing = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
-            dict = existing
+           let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            root = existing
         }
+        var modelsByAgent = (root["modelsByAgent"] as? [String: String]) ?? [:]
         if let a = agent, !a.isEmpty {
-            dict["agentName"] = a
+            let norm = Self.normalizeAgentDisplayName(a)
+            root["agentName"] = norm
+            if let m = model, !m.isEmpty {
+                root["modelName"] = m
+                modelsByAgent[norm] = m
+            } else {
+                root["modelName"] = ""
+            }
+        } else if let m = model, !m.isEmpty {
+            root["modelName"] = m
         }
-        if let m = model, !m.isEmpty {
-            dict["modelName"] = m
-        }
-        if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted]) {
+        root["modelsByAgent"] = modelsByAgent
+        if let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: operatorStateFileURL, options: .atomic)
         }
     }
@@ -290,7 +359,9 @@ public final class SessionBillingManager: @unchecked Sendable {
     public static func normalizeAgentDisplayName(_ rawName: String) -> String {
         let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
-        if lower.contains("antigravity") {
+        if lower == "dsh" || lower == "dsh-mcp-client" || lower.hasPrefix("dsh-") || lower.hasPrefix("dsh_") || lower.contains("deepseek harness") {
+            return "dsh"
+        } else if lower.contains("antigravity") {
             return "Antigravity"
         } else if lower.contains("openclaw") || lower.contains("clawd") {
             return "OpenClaw"
@@ -319,10 +390,11 @@ public final class SessionBillingManager: @unchecked Sendable {
     public func registerMCPClient(name: String?, modelHint: String? = nil) {
         let normalizedName = name.map { Self.normalizeAgentDisplayName($0) }
         let inferredOrExplicitModel: String?
-        if let m = modelHint, !m.isEmpty {
+        if let m = modelHint?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty {
             inferredOrExplicitModel = m
         } else if let n = normalizedName, !n.isEmpty {
-            inferredOrExplicitModel = Self.inferModelForAgent(n, ancestryText: n.lowercased())
+            let inferred = Self.inferModelForAgent(n, ancestryText: n.lowercased())
+            inferredOrExplicitModel = inferred.isEmpty ? nil : inferred
         } else {
             inferredOrExplicitModel = nil
         }
@@ -331,8 +403,14 @@ public final class SessionBillingManager: @unchecked Sendable {
         if let n = normalizedName, !n.isEmpty {
             mcpClientName = n
             lastExplicitAgent = n
-        }
-        if let m = inferredOrExplicitModel, !m.isEmpty {
+            if let m = inferredOrExplicitModel, !m.isEmpty {
+                mcpModelHint = m
+                lastExplicitModel = m
+                lastModelByAgent[n] = m
+            } else {
+                mcpModelHint = nil
+            }
+        } else if let m = inferredOrExplicitModel, !m.isEmpty {
             mcpModelHint = m
             lastExplicitModel = m
         }
@@ -343,8 +421,8 @@ public final class SessionBillingManager: @unchecked Sendable {
     }
 
     /// Inspects explicit flags, environment variables, MCP handshake, live macOS process ancestry (`getppid()` chain with
-    /// full executable path + command-line arguments), and persisted operator context to determine which AI Agent and
-    /// LLM Model is currently operating ComputerUseX in real time.
+    /// full executable path + command-line arguments), and persisted per-agent operator context to determine which AI Agent
+    /// and LLM Model is currently operating ComputerUseX in real time.
     public func detectCurrentOperator(
         explicitAgent: String? = nil,
         explicitModel: String? = nil
@@ -359,7 +437,9 @@ public final class SessionBillingManager: @unchecked Sendable {
 
         lock.lock()
         let prevStickyAgent = lastExplicitAgent
-        let prevStickyModel = lastExplicitModel
+        let currentMcpAgent = mcpClientName
+        let currentMcpModel = mcpModelHint
+        let storedModelMap = lastModelByAgent
         lock.unlock()
 
         // Walk parent process chain (up to 9 levels) to detect the live calling Agent process
@@ -371,10 +451,9 @@ public final class SessionBillingManager: @unchecked Sendable {
         if resolvedAgent == nil || resolvedAgent!.isEmpty {
             if let envAgent = env["CUX_AGENT"] ?? env["OCU_AGENT"] ?? env["MCP_CLIENT_NAME"], !envAgent.isEmpty {
                 resolvedAgent = Self.normalizeAgentDisplayName(envAgent)
-            } else if let mcpAgent = mcpClientName, !mcpAgent.isEmpty {
+            } else if let mcpAgent = currentMcpAgent, !mcpAgent.isEmpty {
                 resolvedAgent = Self.normalizeAgentDisplayName(mcpAgent)
             } else if let liveAgent = liveAncestryAgent, !liveAgent.isEmpty {
-                // Live process ancestry ALWAYS takes priority over stale stickyAgent from a previous session!
                 resolvedAgent = liveAgent
             } else if let sticky = prevStickyAgent, !sticky.isEmpty {
                 resolvedAgent = Self.normalizeAgentDisplayName(sticky)
@@ -385,49 +464,57 @@ public final class SessionBillingManager: @unchecked Sendable {
             }
         }
 
-        let finalAgent = resolvedAgent ?? "Antigravity"
-        let agentChangedFromSticky = (prevStickyAgent != nil) && (Self.normalizeAgentDisplayName(prevStickyAgent!) != finalAgent)
+        let finalAgent = resolvedAgent ?? "Terminal CLI Agent"
+        let agentOwnStickyModel = storedModelMap[finalAgent]
 
-        var resolvedModel: String? = cleanExplicitModel
-        if resolvedModel == nil || resolvedModel!.isEmpty {
-            if let envModel = env["CUX_MODEL"] ?? env["OCU_MODEL"] ?? env["ANTHROPIC_MODEL"] ?? env["OPENAI_MODEL"] ?? env["GEMINI_MODEL"] ?? env["MINIMAX_MODEL"], !envModel.isEmpty {
+        var resolvedModel: String? = (cleanExplicitModel?.isEmpty == false) ? cleanExplicitModel : nil
+        if resolvedModel == nil {
+            if let envModel = env["CUX_MODEL"] ?? env["OCU_MODEL"] ?? env["ANTHROPIC_MODEL"] ?? env["OPENAI_MODEL"] ?? env["GEMINI_MODEL"] ?? env["MINIMAX_MODEL"],
+               !envModel.isEmpty,
+               Self.isModelCompatibleWithAgent(model: envModel, agent: finalAgent) {
                 resolvedModel = envModel
-            } else if let mcpMod = mcpModelHint, !mcpMod.isEmpty, mcpClientName == finalAgent {
+            } else if let mcpMod = currentMcpModel,
+                      !mcpMod.isEmpty,
+                      currentMcpAgent == finalAgent,
+                      Self.isModelCompatibleWithAgent(model: mcpMod, agent: finalAgent) {
                 resolvedModel = mcpMod
-            } else if !agentChangedFromSticky,
-                      let stickyMod = prevStickyModel,
-                      !stickyMod.isEmpty,
-                      Self.isModelCompatibleWithAgent(model: stickyMod, agent: finalAgent) {
-                resolvedModel = stickyMod
+            } else if let ownMod = agentOwnStickyModel,
+                      !ownMod.isEmpty,
+                      Self.isModelCompatibleWithAgent(model: ownMod, agent: finalAgent) {
+                resolvedModel = ownMod
             } else {
                 resolvedModel = Self.inferModelForAgent(finalAgent, ancestryText: joinedAncestry)
             }
         }
 
-        let finalModel = (resolvedModel != nil && !resolvedModel!.isEmpty)
-            ? resolvedModel!
-            : Self.inferModelForAgent(finalAgent, ancestryText: joinedAncestry)
+        let finalModel = resolvedModel ?? ""
 
         lock.lock()
-        let shouldPersist = (lastExplicitAgent != finalAgent) || (lastExplicitModel != finalModel)
+        let prevForAgent = lastModelByAgent[finalAgent]
+        let shouldPersist = (lastExplicitAgent != finalAgent) || (!finalModel.isEmpty && prevForAgent != finalModel)
         lastExplicitAgent = finalAgent
-        lastExplicitModel = finalModel
+        if !finalModel.isEmpty {
+            lastExplicitModel = finalModel
+            lastModelByAgent[finalAgent] = finalModel
+        }
         lock.unlock()
 
         if shouldPersist {
-            savePersistedOperatorContext(agent: finalAgent, model: finalModel)
+            savePersistedOperatorContext(agent: finalAgent, model: finalModel.isEmpty ? nil : finalModel)
         }
 
         return AgentOperatorIdentity(
             agentName: finalAgent,
             modelName: finalModel,
             clientPid: getpid(),
-            sourceDescription: (cleanExplicitModel != nil) ? "agent-reported" : "ancestry"
+            sourceDescription: (cleanExplicitModel?.isEmpty == false) ? "agent-reported" : (finalModel.isEmpty ? "unknown" : "ancestry")
         )
     }
 
     private static func detectAgentFromAncestryAndEnv(joinedAncestry: String, env: [String: String]) -> String? {
-        if joinedAncestry.contains("antigravity") || env["ANTIGRAVITY_AGENT"] != nil || env["__CFBundleIdentifier"]?.lowercased().contains("antigravity") == true {
+        if joinedAncestry.contains("dsh-mcp-client") || joinedAncestry.contains("deepseek-harness") || joinedAncestry.contains("/dsh ") || env["DSH_AGENT"] != nil {
+            return "dsh"
+        } else if joinedAncestry.contains("antigravity") || env["ANTIGRAVITY_AGENT"] != nil || env["__CFBundleIdentifier"]?.lowercased().contains("antigravity") == true {
             return "Antigravity"
         } else if joinedAncestry.contains("openclaw") || joinedAncestry.contains("clawd") || env["OPENCLAW_HOME"] != nil {
             return "OpenClaw"
@@ -453,23 +540,46 @@ public final class SessionBillingManager: @unchecked Sendable {
         return nil
     }
 
-    private static func isModelCompatibleWithAgent(model: String, agent: String) -> Bool {
-        let lowerAgent = agent.lowercased()
-        let lowerModel = model.lowercased()
+    public static func isModelCompatibleWithAgent(model: String, agent: String) -> Bool {
+        let lowerAgent = agent.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerModel = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lowerModel.isEmpty else { return false }
+        // Never allow Antigravity's internal "Gemini 4 Argon" default to bleed into any other agent.
+        if lowerModel.contains("argon") && !lowerAgent.contains("antigravity") {
+            return false
+        }
         if lowerAgent.contains("antigravity") {
             return lowerModel.contains("gemini") || lowerModel.contains("argon") || lowerModel.contains("claude")
         }
         if lowerAgent.contains("openclaw") {
-            // Never let Antigravity's internal "Gemini 4 Argon" default leak into OpenClaw unless configured in openclaw.json
-            if lowerModel.contains("argon") { return false }
             return true
+        }
+        if lowerAgent == "dsh" || lowerAgent.hasPrefix("dsh-") {
+            return !lowerModel.contains("argon")
+        }
+        if lowerAgent.contains("codex") {
+            return lowerModel.contains("codex") || lowerModel.contains("gpt") || lowerModel.contains("o1") || lowerModel.contains("o3") || lowerModel.contains("o4")
+        }
+        if lowerAgent.contains("claude") {
+            return lowerModel.contains("claude") || lowerModel.contains("sonnet") || lowerModel.contains("opus") || lowerModel.contains("haiku")
+        }
+        if lowerAgent.contains("minimax") || lowerAgent.contains("mmx") {
+            return lowerModel.contains("minimax") || lowerModel.contains("abab")
         }
         return true
     }
 
-    private static func inferModelForAgent(_ agent: String, ancestryText: String) -> String {
+    public static func inferModelForAgent(_ agent: String, ancestryText: String) -> String {
         let lowerAgent = agent.lowercased()
         let home = FileManager.default.homeDirectoryForCurrentUser
+        let env = ProcessInfo.processInfo.environment
+
+        if lowerAgent == "dsh" || lowerAgent.hasPrefix("dsh-") {
+            if let dshModel = env["DSH_MODEL"] ?? env["DEEPSEEK_MODEL"], !dshModel.isEmpty {
+                return dshModel
+            }
+            return ""
+        }
 
         if lowerAgent.contains("codex") {
             if let toml = try? String(contentsOf: home.appendingPathComponent(".codex/config.toml"), encoding: .utf8) {
@@ -540,7 +650,7 @@ public final class SessionBillingManager: @unchecked Sendable {
             return "Gemini 2.5 Pro"
         }
 
-        return "Gemini 4 Argon Medium"
+        return ""
     }
 
     private static func collectProcessAncestry(maxDepth: Int) -> [String] {
@@ -634,10 +744,10 @@ public final class SessionBillingManager: @unchecked Sendable {
         return max(1, estimated)
     }
 
-    /// Immediately updates the active operator identity and broadcasts `.operatorStatus` to the HUD / Mini PiP / MenuBar
-    /// BEFORE a command starts executing (so cursor animations and status pills show the real caller right away).
-    public func notifyCommandStarting(request: IPCRequest) {
-        let ignoredCommands: Set<String> = ["hud_event", "status", "bill", "bills", "audit", "dashboard", "open", "session_finish"]
+    /// Immediately updates the active operator identity for this session and broadcasts `.operatorStatus`
+    /// BEFORE a command starts executing — without finalizing or disrupting any other concurrent Agent session.
+    public func notifyCommandStarting(request: IPCRequest, sessionKey: String? = nil) {
+        let ignoredCommands: Set<String> = ["hud_event", "status", "bill", "bills", "audit", "dashboard", "open", "session_finish", "config"]
         if ignoredCommands.contains(request.command) {
             return
         }
@@ -646,22 +756,25 @@ public final class SessionBillingManager: @unchecked Sendable {
             explicitAgent: request.agentName,
             explicitModel: request.modelName
         )
+        let sk = sessionKey ?? ExecutionSessionContext.currentSessionKey ?? Self.resolveSessionKey(for: request, resolvedAgentName: identity.agentName)
 
         lock.lock()
-        // If a different Agent takes over while an older Agent's session was still open, finalize the previous Agent's bill cleanly
-        if activeSessionId != nil && !activeSteps.isEmpty && currentOperator.agentName != identity.agentName {
-            lock.unlock()
-            _ = finalizeCurrentSessionIfActive(isIdleTimeout: true)
-            lock.lock()
+        var actionCount = 0
+        var totalTokens = 0
+        var runningCost = 0.0
+        if var existing = activeSessions[sk] {
+            existing.operatorIdentity = identity
+            existing.lastActivityDate = Date()
+            activeSessions[sk] = existing
+            actionCount = existing.steps.count
+            totalTokens = existing.inputTokens + existing.outputTokens
+            runningCost = Self.computeCostUSD(
+                inputTokens: existing.inputTokens,
+                outputTokens: existing.outputTokens,
+                modelName: identity.modelName
+            )
         }
-        currentOperator = identity
-        let actionCount = activeSteps.count
-        let totalTokens = cumulativeInputTokens + cumulativeOutputTokens
-        let runningCost = Self.computeCostUSD(
-            inputTokens: cumulativeInputTokens,
-            outputTokens: cumulativeOutputTokens,
-            modelName: identity.modelName
-        )
+        lastActiveSessionKey = sk
         lock.unlock()
 
         let targetDesc = request.target ?? request.app ?? request.command
@@ -673,18 +786,19 @@ public final class SessionBillingManager: @unchecked Sendable {
                 actionCount: actionCount,
                 totalTokens: totalTokens,
                 costUSD: runningCost
-            )
+            ),
+            sessionKey: sk
         )
     }
 
-    /// Records a single command execution into the current active session bill and emits live operator HUD updates.
+    /// Records a single command execution into its own session bill and emits scoped live operator HUD updates.
     public func recordCommandUsage(
         request: IPCRequest,
         response: IPCResponse,
-        elapsedMs: Int
+        elapsedMs: Int,
+        sessionKey: String? = nil
     ) {
-        // Skip internal HUD event forwarding, pure status pings, or outer batch containers (inner steps are recorded individually)
-        let ignoredCommands: Set<String> = ["hud_event", "status", "bill", "bills", "audit", "batch", "dashboard", "open", "session_finish"]
+        let ignoredCommands: Set<String> = ["hud_event", "status", "bill", "bills", "audit", "batch", "dashboard", "open", "session_finish", "config"]
         if ignoredCommands.contains(request.command) {
             return
         }
@@ -693,13 +807,12 @@ public final class SessionBillingManager: @unchecked Sendable {
             explicitAgent: request.agentName,
             explicitModel: request.modelName
         )
+        let sk = sessionKey ?? ExecutionSessionContext.currentSessionKey ?? Self.resolveSessionKey(for: request, resolvedAgentName: identity.agentName)
 
-        // Estimate input tokens (tool call arguments + ~160 tokens of LLM tool-use framing per step)
         let reqData = (try? JSONEncoder().encode(request)) ?? Data()
         let reqStr = String(data: reqData, encoding: .utf8) ?? ""
         let stepInputTokens = 160 + Self.estimateTokens(for: reqStr)
 
-        // Estimate output tokens & saved tokens
         var stepOutputTokens = 45
         var stepVisionTokens = 0
         var stepSavedTokens = 0
@@ -728,34 +841,29 @@ public final class SessionBillingManager: @unchecked Sendable {
             }
         }
 
-        lock.lock()
         let now = Date()
-        if activeSessionId == nil {
-            activeSessionId = UUID().uuidString.prefix(8).lowercased()
-            // Start time is the moment the very first command began executing
-            sessionStartDate = now.addingTimeInterval(-Double(max(1, elapsedMs)) / 1000.0)
-            activeTargetApps = []
-            activeSteps = []
-            cumulativeInputTokens = 0
-            cumulativeOutputTokens = 0
-            cumulativeVisionTokens = 0
-            cumulativeSavedTokens = 0
-            cumulativeExecutionMs = 0
-        }
-        lastActivityDate = now
-        currentOperator = identity
+        let snapApp = ElementSnapshotStore.shared.currentSnapshot(forSession: sk)?.activeApp
 
-        if let app = targetApp, !app.isEmpty, !activeTargetApps.contains(app) {
-            activeTargetApps.append(app)
-        } else if let snapApp = ElementSnapshotStore.shared.currentSnapshot()?.activeApp,
-                  !snapApp.isEmpty,
-                  !activeTargetApps.contains(snapApp) {
-            activeTargetApps.append(snapApp)
+        lock.lock()
+        var session = activeSessions[sk] ?? ActiveBillingSession(
+            sessionKey: sk,
+            billId: String(UUID().uuidString.prefix(8)).lowercased(),
+            startDate: now.addingTimeInterval(-Double(max(1, elapsedMs)) / 1000.0),
+            lastActivityDate: now,
+            operatorIdentity: identity
+        )
+        session.lastActivityDate = now
+        session.operatorIdentity = identity
+
+        if let app = targetApp, !app.isEmpty, !session.targetApps.contains(app) {
+            session.targetApps.append(app)
+        } else if let snapApp, !snapApp.isEmpty, !session.targetApps.contains(snapApp) {
+            session.targetApps.append(snapApp)
         }
 
         let stepRecord = UsageStepRecord(
             command: request.command,
-            targetApp: targetApp ?? activeTargetApps.last,
+            targetApp: targetApp ?? session.targetApps.last,
             targetDescription: targetDesc,
             elapsedMs: elapsedMs,
             inputTokens: stepInputTokens,
@@ -763,23 +871,24 @@ public final class SessionBillingManager: @unchecked Sendable {
             visionTokens: stepVisionTokens,
             savedTokens: stepSavedTokens
         )
-        activeSteps.append(stepRecord)
-        cumulativeInputTokens += stepInputTokens
-        cumulativeOutputTokens += stepOutputTokens
-        cumulativeVisionTokens += stepVisionTokens
-        cumulativeSavedTokens += stepSavedTokens
-        cumulativeExecutionMs += max(1, elapsedMs)
+        session.steps.append(stepRecord)
+        session.inputTokens += stepInputTokens
+        session.outputTokens += stepOutputTokens
+        session.visionTokens += stepVisionTokens
+        session.savedTokens += stepSavedTokens
+        session.executionMs += max(1, elapsedMs)
 
-        let totalTokens = cumulativeInputTokens + cumulativeOutputTokens
+        let totalTokens = session.inputTokens + session.outputTokens
         let runningCost = Self.computeCostUSD(
-            inputTokens: cumulativeInputTokens,
-            outputTokens: cumulativeOutputTokens,
+            inputTokens: session.inputTokens,
+            outputTokens: session.outputTokens,
             modelName: identity.modelName
         )
-        let actionCount = activeSteps.count
+        let actionCount = session.steps.count
+        activeSessions[sk] = session
+        lastActiveSessionKey = sk
         lock.unlock()
 
-        // Emit real-time operator identity & running usage telemetry to HUD / Mini PiP / MenuBar!
         KillSwitchMonitor.shared.emitHUDEvent(
             .operatorStatus(
                 agentName: identity.agentName,
@@ -788,146 +897,173 @@ public final class SessionBillingManager: @unchecked Sendable {
                 actionCount: actionCount,
                 totalTokens: totalTokens,
                 costUSD: runningCost
-            )
+            ),
+            sessionKey: sk
         )
 
-        scheduleIdleSessionFinalize()
+        scheduleIdleSessionFinalize(for: sk)
     }
 
-    private func scheduleIdleSessionFinalize() {
+    private func scheduleIdleSessionFinalize(for sessionKey: String) {
         lock.lock()
-        idleFinalizeWorkItem?.cancel()
+        guard var session = activeSessions[sessionKey] else {
+            lock.unlock()
+            return
+        }
+        session.idleFinalizeWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
-            _ = self.finalizeCurrentSessionIfActive(isIdleTimeout: true)
+            _ = self.finalizeSessionIfActive(sessionKey: sessionKey, isIdleTimeout: true)
         }
-        idleFinalizeWorkItem = item
+        session.idleFinalizeWorkItem = item
+        activeSessions[sessionKey] = session
         let timeout = sessionIdleTimeoutSeconds
         lock.unlock()
 
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: item)
     }
 
-    /// Returns a live snapshot of the currently active session bill (or the most recent completed bill if idle).
-    public func currentOrLatestBill() -> UsageSessionBill? {
+    private func resolveTargetSessionKeyLocked(sessionKey: String?, agentName: String?) -> String? {
+        if let sk = sessionKey, activeSessions[sk] != nil {
+            return sk
+        }
+        if let rawAgent = agentName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawAgent.isEmpty {
+            let norm = Self.normalizeAgentDisplayName(rawAgent)
+            if let hit = activeSessions.values.first(where: { $0.operatorIdentity.agentName == norm }) {
+                return hit.sessionKey
+            }
+            if let sk = sessionKey, sk.hasPrefix("sid:") {
+                return nil
+            }
+        }
+        if sessionKey == nil && agentName == nil {
+            if let last = lastActiveSessionKey, activeSessions[last] != nil {
+                return last
+            }
+            if activeSessions.count == 1 {
+                return activeSessions.keys.first
+            }
+            return activeSessions.values.max(by: { $0.lastActivityDate < $1.lastActivityDate })?.sessionKey
+        }
+        return nil
+    }
+
+    private func buildBill(from session: ActiveBillingSession, effectiveEnd: Date, explicitInputTokens: Int? = nil, explicitOutputTokens: Int? = nil) -> UsageSessionBill {
+        let activeSec = Double(session.executionMs) / 1000.0
+        let totalWallSec = max(activeSec, effectiveEnd.timeIntervalSince(session.startDate))
+        let inTok = explicitInputTokens ?? session.inputTokens
+        let outTok = explicitOutputTokens ?? session.outputTokens
+        let totTok = inTok + outTok
+        let cost = Self.computeCostUSD(
+            inputTokens: inTok,
+            outputTokens: outTok,
+            modelName: session.operatorIdentity.modelName
+        )
+        let savedCost = Self.computeCostUSD(
+            inputTokens: session.savedTokens / 2,
+            outputTokens: session.savedTokens / 2,
+            modelName: session.operatorIdentity.modelName
+        )
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return UsageSessionBill(
+            billId: session.billId,
+            startTime: formatter.string(from: session.startDate),
+            endTime: formatter.string(from: effectiveEnd),
+            agentName: session.operatorIdentity.agentName,
+            modelName: session.operatorIdentity.modelName,
+            sessionKey: session.sessionKey,
+            targetApps: session.targetApps,
+            actionCount: session.steps.count,
+            totalDurationSeconds: totalWallSec,
+            activeExecutionMs: session.executionMs,
+            inputTokens: inTok,
+            outputTokens: outTok,
+            visionTokens: session.visionTokens,
+            totalTokens: totTok,
+            savedTokens: session.savedTokens,
+            costUSD: cost,
+            savedCostUSD: savedCost,
+            steps: session.steps
+        )
+    }
+
+    /// Returns a live snapshot of the requested (or most recent active) session bill, or the latest completed bill if idle.
+    public func currentOrLatestBill(sessionKey: String? = nil, agentName: String? = nil) -> UsageSessionBill? {
         lock.lock()
-        if let sid = activeSessionId, let start = sessionStartDate {
-            let end = Date()
-            let duration = max(Double(cumulativeExecutionMs) / 1000.0, end.timeIntervalSince(start))
-            let totalTok = cumulativeInputTokens + cumulativeOutputTokens
-            let cost = Self.computeCostUSD(
-                inputTokens: cumulativeInputTokens,
-                outputTokens: cumulativeOutputTokens,
-                modelName: currentOperator.modelName
-            )
-            let savedCost = Self.computeCostUSD(
-                inputTokens: cumulativeSavedTokens / 2,
-                outputTokens: cumulativeSavedTokens / 2,
-                modelName: currentOperator.modelName
-            )
-            let formatter = DateFormatter()
-            formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-            let bill = UsageSessionBill(
-                billId: sid,
-                startTime: formatter.string(from: start),
-                endTime: formatter.string(from: end),
-                agentName: currentOperator.agentName,
-                modelName: currentOperator.modelName,
-                targetApps: activeTargetApps,
-                actionCount: activeSteps.count,
-                totalDurationSeconds: duration,
-                activeExecutionMs: cumulativeExecutionMs,
-                inputTokens: cumulativeInputTokens,
-                outputTokens: cumulativeOutputTokens,
-                visionTokens: cumulativeVisionTokens,
-                totalTokens: totalTok,
-                savedTokens: cumulativeSavedTokens,
-                costUSD: cost,
-                savedCostUSD: savedCost,
-                steps: activeSteps
-            )
+        let effectiveKey = resolveTargetSessionKeyLocked(
+            sessionKey: sessionKey ?? ExecutionSessionContext.currentSessionKey,
+            agentName: agentName
+        )
+        if let key = effectiveKey, let session = activeSessions[key] {
+            let bill = buildBill(from: session, effectiveEnd: Date())
             lock.unlock()
             return bill
         }
         lock.unlock()
+        if let agentName {
+            let norm = Self.normalizeAgentDisplayName(agentName)
+            if let match = recentBills(limit: 20).last(where: { $0.agentName == norm }) {
+                return match
+            }
+        }
         return recentBills(limit: 1).last
     }
 
-    /// Finalizes the active session into a persisted `UsageSessionBill` and writes it to `~/.opencomputeruse/bills.jsonl`.
+    /// Finalizes ONLY the specified session (never affecting other concurrent sessions) and persists to `bills.jsonl`.
+    @discardableResult
+    public func finalizeSessionIfActive(
+        sessionKey: String? = nil,
+        agentName: String? = nil,
+        explicitInputTokens: Int? = nil,
+        explicitOutputTokens: Int? = nil,
+        isIdleTimeout: Bool = false
+    ) -> UsageSessionBill? {
+        lock.lock()
+        let resolvedKey = resolveTargetSessionKeyLocked(
+            sessionKey: sessionKey ?? ExecutionSessionContext.currentSessionKey,
+            agentName: agentName
+        )
+        guard let key = resolvedKey, var session = activeSessions.removeValue(forKey: key) else {
+            lock.unlock()
+            return nil
+        }
+        session.idleFinalizeWorkItem?.cancel()
+        session.idleFinalizeWorkItem = nil
+        if lastActiveSessionKey == key {
+            lastActiveSessionKey = activeSessions.values.max(by: { $0.lastActivityDate < $1.lastActivityDate })?.sessionKey
+        }
+        guard !session.steps.isEmpty else {
+            lock.unlock()
+            return nil
+        }
+        let effectiveEnd = isIdleTimeout ? session.lastActivityDate : Date()
+        let completedBill = buildBill(
+            from: session,
+            effectiveEnd: effectiveEnd,
+            explicitInputTokens: explicitInputTokens,
+            explicitOutputTokens: explicitOutputTokens
+        )
+        lock.unlock()
+
+        persistBill(completedBill)
+        KillSwitchMonitor.shared.emitHUDEvent(.sessionBillCompleted(completedBill), sessionKey: key)
+        return completedBill
+    }
+
     @discardableResult
     public func finalizeCurrentSessionIfActive(
         explicitInputTokens: Int? = nil,
         explicitOutputTokens: Int? = nil,
         isIdleTimeout: Bool = false
     ) -> UsageSessionBill? {
-        lock.lock()
-        idleFinalizeWorkItem?.cancel()
-        idleFinalizeWorkItem = nil
-
-        guard let sid = activeSessionId, let start = sessionStartDate, !activeSteps.isEmpty else {
-            lock.unlock()
-            return nil
-        }
-
-        // If finalized explicitly via `ocu bill --finish`, measure up to `Date()` (including final Agent verification).
-        // If finalized via idle timeout, measure up to `lastActivityDate` (start of step 1 -> completion of step N, including all LLM thinking intervals between steps).
-        let effectiveEnd = isIdleTimeout ? (lastActivityDate ?? Date()) : Date()
-        let activeSec = Double(cumulativeExecutionMs) / 1000.0
-        let totalWallSec = max(activeSec, effectiveEnd.timeIntervalSince(start))
-
-        let inTok = explicitInputTokens ?? cumulativeInputTokens
-        let outTok = explicitOutputTokens ?? cumulativeOutputTokens
-        let totTok = inTok + outTok
-        let cost = Self.computeCostUSD(
-            inputTokens: inTok,
-            outputTokens: outTok,
-            modelName: currentOperator.modelName
+        finalizeSessionIfActive(
+            sessionKey: ExecutionSessionContext.currentSessionKey,
+            agentName: ExecutionSessionContext.currentAgentName,
+            explicitInputTokens: explicitInputTokens,
+            explicitOutputTokens: explicitOutputTokens,
+            isIdleTimeout: isIdleTimeout
         )
-        let savedCost = Self.computeCostUSD(
-            inputTokens: cumulativeSavedTokens / 2,
-            outputTokens: cumulativeSavedTokens / 2,
-            modelName: currentOperator.modelName
-        )
-
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-
-        let completedBill = UsageSessionBill(
-            billId: sid,
-            startTime: formatter.string(from: start),
-            endTime: formatter.string(from: effectiveEnd),
-            agentName: currentOperator.agentName,
-            modelName: currentOperator.modelName,
-            targetApps: activeTargetApps,
-            actionCount: activeSteps.count,
-            totalDurationSeconds: totalWallSec,
-            activeExecutionMs: cumulativeExecutionMs,
-            inputTokens: inTok,
-            outputTokens: outTok,
-            visionTokens: cumulativeVisionTokens,
-            totalTokens: totTok,
-            savedTokens: cumulativeSavedTokens,
-            costUSD: cost,
-            savedCostUSD: savedCost,
-            steps: activeSteps
-        )
-
-        // Reset active state
-        activeSessionId = nil
-        sessionStartDate = nil
-        lastActivityDate = nil
-        activeTargetApps = []
-        activeSteps = []
-        cumulativeInputTokens = 0
-        cumulativeOutputTokens = 0
-        cumulativeVisionTokens = 0
-        cumulativeSavedTokens = 0
-        cumulativeExecutionMs = 0
-        lock.unlock()
-
-        persistBill(completedBill)
-        KillSwitchMonitor.shared.emitHUDEvent(.sessionBillCompleted(completedBill))
-        return completedBill
     }
 
     private func persistBill(_ bill: UsageSessionBill) {

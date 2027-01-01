@@ -230,19 +230,20 @@ public final class AXScanner: @unchecked Sendable {
         return false
     }
 
-    public func performNativePress(ref: String) -> Bool {
-        guard let element = resolveLiveAXElement(for: ref) else {
+    public func performNativePress(ref: String, pid: Int32? = nil) -> Bool {
+        guard let element = resolveLiveAXElement(for: ref, pid: pid) else {
             return false
         }
-        var pid: pid_t = 0
-        AXUIElementGetPid(element, &pid)
-        let wid = pid > 0 ? (SyntheticFocusEnforcer.shared.pinnedWindowID(forPid: pid) ?? 0) : 0
+        var elPid: pid_t = 0
+        AXUIElementGetPid(element, &elPid)
+        let resolvedPid = elPid > 0 ? elPid : (pid ?? 0)
+        let wid = resolvedPid > 0 ? (SyntheticFocusEnforcer.shared.pinnedWindowID(forPid: resolvedPid) ?? 0) : 0
         let role = copyStringAttribute(element, kAXRoleAttribute as String) ?? ""
         let isTextRole = (role == "AXTextArea" || role == "AXTextField" || role == "AXSearchField" || role == "AXComboBox")
 
         return SpaceFocusMonitor.shared.traceSubStep(
             "AXScanner.performNativePress(\(ref):\(role))",
-            targetPid: pid,
+            targetPid: resolvedPid,
             windowID: wid
         ) {
             // Direct fast-path for Send / Submit buttons: never blur the input box
@@ -957,8 +958,8 @@ public final class AXScanner: @unchecked Sendable {
     }
 
     /// Performs secondary AX actions (`AXShowMenu`, `AXIncrement`, `AXDecrement`, `AXPick`, `AXCancel`) on an element.
-    public func performSecondaryAction(ref: String, actionName: String = "AXShowMenu") -> Bool {
-        guard let element = resolveLiveAXElement(for: ref) else {
+    public func performSecondaryAction(ref: String, actionName: String = "AXShowMenu", pid: Int32? = nil) -> Bool {
+        guard let element = resolveLiveAXElement(for: ref, pid: pid) else {
             return false
         }
         let normalized: String

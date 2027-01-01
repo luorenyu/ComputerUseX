@@ -67,9 +67,15 @@ public final class ActionVisualChoreographer: @unchecked Sendable {
 
     private let lock = NSLock()
     private var _profileOverride: MotionProfile? = nil
-    private var _batchDepth: Int = 0
+    private var _batchDepthBySession: [String: Int] = [:]
 
     private init() {}
+
+    private func resolvedSessionKey(_ explicit: String?) -> String {
+        if let s = explicit, !s.isEmpty { return s }
+        if let s = ExecutionSessionContext.currentSessionKey, !s.isEmpty { return s }
+        return "default"
+    }
 
     public var profileOverride: MotionProfile? {
         get {
@@ -91,21 +97,33 @@ public final class ActionVisualChoreographer: @unchecked Sendable {
         return MotionProfile.fromEnvironment()
     }
 
-    public var isBatchContext: Bool {
+    public func isBatchContext(forSession sessionKey: String? = nil) -> Bool {
+        let sk = resolvedSessionKey(sessionKey)
         lock.lock()
         defer { lock.unlock() }
-        return _batchDepth > 0
+        return (_batchDepthBySession[sk] ?? 0) > 0
     }
 
-    public func beginBatch() {
+    public var isBatchContext: Bool {
+        isBatchContext(forSession: nil)
+    }
+
+    public func beginBatch(sessionKey: String? = nil) {
+        let sk = resolvedSessionKey(sessionKey)
         lock.lock()
-        _batchDepth += 1
+        _batchDepthBySession[sk, default: 0] += 1
         lock.unlock()
     }
 
-    public func endBatch() {
+    public func endBatch(sessionKey: String? = nil) {
+        let sk = resolvedSessionKey(sessionKey)
         lock.lock()
-        _batchDepth = max(0, _batchDepth - 1)
+        let next = max(0, (_batchDepthBySession[sk] ?? 0) - 1)
+        if next == 0 {
+            _batchDepthBySession.removeValue(forKey: sk)
+        } else {
+            _batchDepthBySession[sk] = next
+        }
         lock.unlock()
     }
 
@@ -379,15 +397,18 @@ public final class ActionVisualChoreographer: @unchecked Sendable {
         releaseDelay: TimeInterval,
         hasHighlight: Bool
     ) {
+        let sk = ExecutionSessionContext.currentSessionKey
         DispatchQueue.global().asyncAfter(deadline: .now() + releaseDelay) {
             KillSwitchMonitor.shared.emitHUDEvent(
-                .virtualCursorPressState(point: point, windowID: windowID, pid: pid, isPressed: false)
+                .virtualCursorPressState(point: point, windowID: windowID, pid: pid, isPressed: false),
+                sessionKey: sk
             )
         }
         if hasHighlight {
             DispatchQueue.global().asyncAfter(deadline: .now() + releaseDelay + 0.32) {
                 KillSwitchMonitor.shared.emitHUDEvent(
-                    .targetHighlight(rect: nil, label: nil, locked: false, windowID: windowID, pid: pid)
+                    .targetHighlight(rect: nil, label: nil, locked: false, windowID: windowID, pid: pid),
+                    sessionKey: sk
                 )
             }
         }

@@ -55,11 +55,23 @@ public final class KillSwitchMonitor: @unchecked Sendable {
         lock.unlock()
     }
 
-    public func emitHUDEvent(_ event: HUDAnimationEvent) {
+    public func emitHUDEvent(_ event: HUDAnimationEvent, sessionKey: String? = nil) {
+        let effectiveKey = sessionKey ?? ExecutionSessionContext.currentSessionKey
+        let payload: HUDAnimationEvent
+        if let sk = effectiveKey, !sk.isEmpty {
+            switch event {
+            case .scoped, .pipConfigChanged:
+                payload = event
+            default:
+                payload = .scoped(sessionKey: sk, event: event)
+            }
+        } else {
+            payload = event
+        }
         lock.lock()
         let handler = _hudHandler
         lock.unlock()
-        handler?(event)
+        handler?(payload)
     }
 
     public func logAction(_ message: String) {

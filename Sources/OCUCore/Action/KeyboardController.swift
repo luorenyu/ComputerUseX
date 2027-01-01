@@ -293,7 +293,7 @@ public final class KeyboardController: @unchecked Sendable {
                         pid: el.pid
                     )
                     if !ok {
-                        _ = AXScanner.shared.performNativePress(ref: el.ref)
+                        _ = AXScanner.shared.performNativePress(ref: el.ref, pid: el.pid)
                         Thread.sleep(forTimeInterval: 0.04)
                         ok = AXScanner.shared.performNativeSetValue(
                             ref: el.ref,
@@ -453,7 +453,7 @@ public final class KeyboardController: @unchecked Sendable {
             if let tRef = target, !tRef.isEmpty,
                let el = try? ElementSnapshotStore.shared.resolveTarget(tRef, expectedSnapshotId: expectedSnapshotId),
                el.source == .ax {
-                _ = AXScanner.shared.performNativePress(ref: el.ref)
+                _ = AXScanner.shared.performNativePress(ref: el.ref, pid: el.pid)
             } else if let pt = clickedPoint {
                 AXScanner.shared.focusElementAtPosition(pid: ctx.pid, point: pt)
             }

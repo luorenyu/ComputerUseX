@@ -17,13 +17,23 @@ public final class MouseController: @unchecked Sendable {
     /// `SyntheticFocusEnforcer` (`CGEventPostToPid`) instead of hijacking the user's physical mouse.
     public var useVirtualCursorByDefault: Bool = true
 
+    private struct SessionCursorState {
+        var virtualCursorLocation: ScreenPoint? = nil
+        var lastCursorActivityAt: Date? = nil
+        var lastTargetPid: Int32? = nil
+        var lastTargetWindowID: UInt32? = nil
+        var lastTargetWindowBounds: ScreenRect? = nil
+        var lastTargetAppName: String? = nil
+    }
+
     private let stateLock = NSLock()
-    private var virtualCursorLocation: ScreenPoint? = nil
-    private var lastCursorActivityAt: Date? = nil
-    private var lastTargetPid: Int32? = nil
-    private var lastTargetWindowID: UInt32? = nil
-    private var lastTargetWindowBounds: ScreenRect? = nil
-    private var lastTargetAppName: String? = nil
+    private var stateBySession: [String: SessionCursorState] = [:]
+
+    private func resolvedSessionKey(_ explicit: String?) -> String {
+        if let sk = explicit, !sk.isEmpty { return sk }
+        if let sk = ExecutionSessionContext.currentSessionKey, !sk.isEmpty { return sk }
+        return "default"
+    }
 
     private var cursorStateFileURL: URL {
         ElementSnapshotStore.shared.cacheDirectory.appendingPathComponent("cursor_state.json")
@@ -39,23 +49,26 @@ public final class MouseController: @unchecked Sendable {
               let decoded = try? JSONDecoder().decode(PersistedCursorState.self, from: data) else {
             return
         }
-        virtualCursorLocation = decoded.cursorLocation
-        lastTargetPid = decoded.targetPid
-        lastTargetWindowID = decoded.targetWindowID
-        lastTargetWindowBounds = decoded.targetWindowBounds
-        lastTargetAppName = decoded.targetAppName
+        var initial = SessionCursorState()
+        initial.virtualCursorLocation = decoded.cursorLocation
+        initial.lastTargetPid = decoded.targetPid
+        initial.lastTargetWindowID = decoded.targetWindowID
+        initial.lastTargetWindowBounds = decoded.targetWindowBounds
+        initial.lastTargetAppName = decoded.targetAppName
+        stateBySession["default"] = initial
         if let pid = decoded.targetPid, let wid = decoded.targetWindowID, pid > 0, wid > 0 {
             SyntheticFocusEnforcer.shared.pinWindow(pid: pid, windowID: wid)
         }
     }
 
-    private func persistStateLocked() {
+    private func persistStateLocked(for sessionKey: String) {
+        guard let st = stateBySession[sessionKey] else { return }
         let state = PersistedCursorState(
-            cursorLocation: virtualCursorLocation,
-            targetPid: lastTargetPid,
-            targetWindowID: lastTargetWindowID,
-            targetWindowBounds: lastTargetWindowBounds,
-            targetAppName: lastTargetAppName
+            cursorLocation: st.virtualCursorLocation,
+            targetPid: st.lastTargetPid,
+            targetWindowID: st.lastTargetWindowID,
+            targetWindowBounds: st.lastTargetWindowBounds,
+            targetAppName: st.lastTargetAppName
         )
         if let data = try? JSONEncoder().encode(state) {
             try? data.write(to: cursorStateFileURL, options: .atomic)
@@ -67,78 +80,90 @@ public final class MouseController: @unchecked Sendable {
         windowID: UInt32,
         bounds: ScreenRect,
         appName: String? = nil,
-        cursorPoint: ScreenPoint? = nil
+        cursorPoint: ScreenPoint? = nil,
+        sessionKey: String? = nil
     ) {
+        let sk = resolvedSessionKey(sessionKey)
         stateLock.lock()
-        lastTargetPid = pid
-        lastTargetWindowID = windowID
-        lastTargetWindowBounds = bounds
+        var st = stateBySession[sk] ?? SessionCursorState()
+        st.lastTargetPid = pid
+        st.lastTargetWindowID = windowID
+        st.lastTargetWindowBounds = bounds
         if let name = appName, !name.isEmpty {
-            lastTargetAppName = name
+            st.lastTargetAppName = name
         }
         if let pt = cursorPoint {
-            virtualCursorLocation = pt
-            lastCursorActivityAt = Date()
-        } else if virtualCursorLocation == nil && bounds.width > 10 && bounds.height > 10 {
-            virtualCursorLocation = bounds.center
+            st.virtualCursorLocation = pt
+            st.lastCursorActivityAt = Date()
+        } else if st.virtualCursorLocation == nil && bounds.width > 10 && bounds.height > 10 {
+            st.virtualCursorLocation = bounds.center
         }
-        persistStateLocked()
+        stateBySession[sk] = st
+        persistStateLocked(for: sk)
         stateLock.unlock()
         SyntheticFocusEnforcer.shared.pinWindow(pid: pid, windowID: windowID)
     }
 
-    public func currentVirtualCursorSnapshot(sessionIdleThreshold: TimeInterval = 30.0) -> (location: ScreenPoint?, isSessionActive: Bool) {
+    public func currentVirtualCursorSnapshot(sessionIdleThreshold: TimeInterval = 30.0, sessionKey: String? = nil) -> (location: ScreenPoint?, isSessionActive: Bool) {
+        let sk = resolvedSessionKey(sessionKey)
         stateLock.lock()
-        let loc = virtualCursorLocation
-        let activity = lastCursorActivityAt
+        let st = stateBySession[sk]
         stateLock.unlock()
-        guard let loc = loc else { return (nil, false) }
-        if let act = activity {
+        guard let loc = st?.virtualCursorLocation else { return (nil, false) }
+        if let act = st?.lastCursorActivityAt {
             return (loc, Date().timeIntervalSince(act) <= sessionIdleThreshold)
         }
         return (loc, false)
     }
 
-    public func commitVirtualCursorLocation(_ point: ScreenPoint) {
+    public func commitVirtualCursorLocation(_ point: ScreenPoint, sessionKey: String? = nil) {
+        let sk = resolvedSessionKey(sessionKey)
         stateLock.lock()
-        virtualCursorLocation = point
-        lastCursorActivityAt = Date()
-        persistStateLocked()
+        var st = stateBySession[sk] ?? SessionCursorState()
+        st.virtualCursorLocation = point
+        st.lastCursorActivityAt = Date()
+        stateBySession[sk] = st
+        persistStateLocked(for: sk)
         stateLock.unlock()
     }
 
-    public func resetVirtualCursorForTesting(location: ScreenPoint?, lastActivity: Date? = nil) {
+    public func resetVirtualCursorForTesting(location: ScreenPoint?, lastActivity: Date? = nil, sessionKey: String? = nil) {
+        let sk = resolvedSessionKey(sessionKey)
         stateLock.lock()
-        virtualCursorLocation = location
-        lastCursorActivityAt = lastActivity
+        var st = stateBySession[sk] ?? SessionCursorState()
+        st.virtualCursorLocation = location
+        st.lastCursorActivityAt = lastActivity
+        stateBySession[sk] = st
         stateLock.unlock()
     }
 
     public var currentVirtualOrPhysicalLocation: ScreenPoint {
+        let sk = resolvedSessionKey(nil)
         stateLock.lock()
-        let savedLoc = virtualCursorLocation
-        let savedBounds = lastTargetWindowBounds
+        let st = stateBySession[sk]
         stateLock.unlock()
-        if let loc = savedLoc {
+        if let loc = st?.virtualCursorLocation {
             return loc
         }
-        if let bounds = savedBounds, bounds.width > 10, bounds.height > 10 {
+        if let bounds = st?.lastTargetWindowBounds, bounds.width > 10, bounds.height > 10 {
             return bounds.center
         }
-        if let snapBounds = ElementSnapshotStore.shared.currentSnapshot()?.screenBounds,
+        if let snapBounds = ElementSnapshotStore.shared.currentSnapshot(forSession: sk)?.screenBounds,
            snapBounds.width > 10, snapBounds.height > 10 {
             return snapBounds.center
         }
         return PermissionManager.shared.currentMouseLocation()
     }
 
-    public var lastResolvedTargetContext: (pid: Int32, windowID: UInt32, bounds: ScreenRect)? {
+    public func lastResolvedTargetContext(forSession sessionKey: String? = nil) -> (pid: Int32, windowID: UInt32, bounds: ScreenRect)? {
+        let sk = resolvedSessionKey(sessionKey)
         stateLock.lock()
-        defer { stateLock.unlock() }
-        if let pid = lastTargetPid, let wid = lastTargetWindowID, let b = lastTargetWindowBounds {
+        let st = stateBySession[sk]
+        stateLock.unlock()
+        if let pid = st?.lastTargetPid, let wid = st?.lastTargetWindowID, let b = st?.lastTargetWindowBounds {
             return (pid, wid, b)
         }
-        if let snap = ElementSnapshotStore.shared.currentSnapshot(),
+        if let snap = ElementSnapshotStore.shared.currentSnapshot(forSession: sk),
            snap.activePid > 0,
            let wid = snap.windowID, wid > 0 {
             return (snap.activePid, wid, snap.screenBounds)
@@ -146,15 +171,21 @@ public final class MouseController: @unchecked Sendable {
         return nil
     }
 
+    public var lastResolvedTargetContext: (pid: Int32, windowID: UInt32, bounds: ScreenRect)? {
+        lastResolvedTargetContext(forSession: nil)
+    }
+
     private func resolveEffectivePreferredTarget(
         at point: ScreenPoint,
         explicitPid: Int32? = nil,
-        explicitApp: String? = nil
+        explicitApp: String? = nil,
+        sessionKey: String? = nil
     ) -> (pid: Int32?, appName: String?) {
         if explicitPid != nil || (explicitApp != nil && !explicitApp!.isEmpty) {
             return (explicitPid, explicitApp)
         }
-        if let snap = ElementSnapshotStore.shared.currentSnapshot(),
+        let sk = resolvedSessionKey(sessionKey)
+        if let snap = ElementSnapshotStore.shared.currentSnapshot(forSession: sk),
            snap.activePid > 0 {
             let padded = ScreenRect(
                 x: snap.screenBounds.x - 24,
@@ -167,11 +198,9 @@ public final class MouseController: @unchecked Sendable {
             }
         }
         stateLock.lock()
-        let savedPid = lastTargetPid
-        let savedBounds = lastTargetWindowBounds
-        let savedApp = lastTargetAppName
+        let st = stateBySession[sk]
         stateLock.unlock()
-        if let pid = savedPid, let bounds = savedBounds {
+        if let pid = st?.lastTargetPid, let bounds = st?.lastTargetWindowBounds {
             let padded = ScreenRect(
                 x: bounds.x - 24,
                 y: bounds.y - 24,
@@ -179,7 +208,7 @@ public final class MouseController: @unchecked Sendable {
                 height: bounds.height + 48
             )
             if padded.contains(point) {
-                return (pid, savedApp)
+                return (pid, st?.lastTargetAppName)
             }
         }
         return (nil, nil)
@@ -414,10 +443,12 @@ public final class MouseController: @unchecked Sendable {
             )
         }
 
-        let effPid = winContext?.pid ?? resolvedElement?.pid ?? pref.pid ?? ElementSnapshotStore.shared.currentSnapshot()?.activePid ?? 0
-        let effWid = winContext?.windowID ?? resolvedElement?.windowID ?? lastTargetWindowID ?? ElementSnapshotStore.shared.currentSnapshot()?.windowID ?? 0
-        let effBounds = winContext?.bounds ?? lastTargetWindowBounds ?? ElementSnapshotStore.shared.currentSnapshot()?.screenBounds ?? ScreenRect(x: 0, y: 0, width: 1200, height: 800)
-        let effAppName = winContext?.appName ?? resolvedElement?.appName ?? pref.appName ?? ElementSnapshotStore.shared.currentSnapshot()?.activeApp
+        let currentCtx: (pid: Int32, windowID: UInt32, bounds: ScreenRect)? = lastResolvedTargetContext(forSession: nil)
+        let currentSnap = ElementSnapshotStore.shared.currentSnapshot()
+        let effPid: Int32 = winContext?.pid ?? resolvedElement?.pid ?? pref.pid ?? currentSnap?.activePid ?? 0
+        let effWid: UInt32 = winContext?.windowID ?? resolvedElement?.windowID ?? currentCtx?.windowID ?? currentSnap?.windowID ?? 0
+        let effBounds: ScreenRect = winContext?.bounds ?? currentCtx?.bounds ?? currentSnap?.screenBounds ?? ScreenRect(x: 0, y: 0, width: 1200, height: 800)
+        let effAppName: String? = winContext?.appName ?? resolvedElement?.appName ?? pref.appName ?? currentSnap?.activeApp
 
         let userFrontmostApp = NSWorkspace.shared.frontmostApplication
         let isBackgroundWindow: Bool = {
@@ -478,7 +509,7 @@ public final class MouseController: @unchecked Sendable {
                 let isBrowserOnCurrentSpace = BrowserBridgeController.shared.isBrowserApp(el.appName, pid: el.pid)
                     && SpaceFocusMonitor.shared.isWindowOnCurrentSpace(windowID: winContext?.windowID ?? el.windowID ?? 0, pid: el.pid)
                 if (axNative || !isBrowserOnCurrentSpace),
-                   AXScanner.shared.performNativePress(ref: el.ref) {
+                   AXScanner.shared.performNativePress(ref: el.ref, pid: el.pid) {
                     restoreUserFocusIfNeeded(el.pid)
                     let ms = Int(Date().timeIntervalSince(startTime) * 1000)
                     KillSwitchMonitor.shared.logAction("🖱️ AXPress \(targetDesc)")
@@ -669,7 +700,7 @@ public final class MouseController: @unchecked Sendable {
         try KillSwitchMonitor.shared.verifySafeToProceed()
         try RealtimeSafetyMonitor.shared.require("drag")
 
-        let startWin = SyntheticFocusEnforcer.shared.resolveTargetWindow(at: startPoint, preferredPid: lastTargetPid)
+        let startWin = SyntheticFocusEnforcer.shared.resolveTargetWindow(at: startPoint, preferredPid: lastResolvedTargetContext?.pid)
         // Check background-first safety BEFORE moving any pointer or triggering ripples/HID drag events.
         let isTitlebarBackgroundMove = startWin.map { rw in
             !SyntheticFocusEnforcer.shared.isWindowFrontmostOnScreen(windowID: rw.windowID, pid: rw.pid) &&
@@ -814,6 +845,7 @@ public final class MouseController: @unchecked Sendable {
         let points = CubicBezierTrajectory.sample(from: startPoint, to: endPoint, steps: 20, curvature: 0.04)
         let stepInterval = max(0.006, duration / Double(points.count))
         let (dc1, dc2) = CubicBezierTrajectory.controlPoints(from: startPoint, to: endPoint, curvature: 0.04)
+        let dragCtx = lastResolvedTargetContext
         if useVirtualCursorByDefault {
             KillSwitchMonitor.shared.emitHUDEvent(
                 .virtualCursorGlide(
@@ -824,8 +856,8 @@ public final class MouseController: @unchecked Sendable {
                     duration: Double(points.count) * stepInterval,
                     targetRect: ScreenRect(x: endPoint.x - 16, y: endPoint.y - 16, width: 32, height: 32),
                     targetLabel: nil,
-                    windowID: startWin?.windowID ?? lastTargetWindowID,
-                    pid: startWin?.pid ?? lastTargetPid
+                    windowID: startWin?.windowID ?? dragCtx?.windowID,
+                    pid: startWin?.pid ?? dragCtx?.pid
                 )
             )
         }
@@ -866,11 +898,11 @@ public final class MouseController: @unchecked Sendable {
         commitVirtualCursorLocation(endPoint)
         if useVirtualCursorByDefault {
             KillSwitchMonitor.shared.emitHUDEvent(
-                .virtualCursorPressState(point: endPoint, windowID: startWin?.windowID ?? lastTargetWindowID, pid: startWin?.pid ?? lastTargetPid, isPressed: false)
+                .virtualCursorPressState(point: endPoint, windowID: startWin?.windowID ?? dragCtx?.windowID, pid: startWin?.pid ?? dragCtx?.pid, isPressed: false)
             )
         }
         KillSwitchMonitor.shared.emitHUDEvent(.clickRipple(point: endPoint, button: .left, clickCount: 1))
-        KillSwitchMonitor.shared.emitHUDEvent(.targetHighlight(rect: nil, label: nil, locked: false, windowID: startWin?.windowID ?? lastTargetWindowID, pid: startWin?.pid ?? lastTargetPid))
+        KillSwitchMonitor.shared.emitHUDEvent(.targetHighlight(rect: nil, label: nil, locked: false, windowID: startWin?.windowID ?? dragCtx?.windowID, pid: startWin?.pid ?? dragCtx?.pid))
 
         let ms = Int(Date().timeIntervalSince(startTime) * 1000)
         let desc = "(\(Int(startPoint.x)),\(Int(startPoint.y))) -> (\(Int(endPoint.x)),\(Int(endPoint.y)))"
@@ -914,12 +946,14 @@ public final class MouseController: @unchecked Sendable {
         }
 
         let fallbackCenter: ScreenPoint = {
+            let sk = resolvedSessionKey(nil)
             stateLock.lock()
-            let savedLoc = virtualCursorLocation
-            let savedBounds = lastTargetWindowBounds
-            let savedPid = lastTargetPid
+            let st = stateBySession[sk]
+            let savedLoc = st?.virtualCursorLocation
+            let savedBounds = st?.lastTargetWindowBounds
+            let savedPid = st?.lastTargetPid
             stateLock.unlock()
-            if let snap = ElementSnapshotStore.shared.currentSnapshot(),
+            if let snap = ElementSnapshotStore.shared.currentSnapshot(forSession: sk),
                snap.screenBounds.width > 40, snap.screenBounds.height > 40 {
                 if let loc = savedLoc, snap.screenBounds.contains(loc), savedPid == snap.activePid {
                     return loc
@@ -982,9 +1016,11 @@ public final class MouseController: @unchecked Sendable {
 
         defer {
             if targetElement != nil {
+                let sk = ExecutionSessionContext.currentSessionKey
                 DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) {
                     KillSwitchMonitor.shared.emitHUDEvent(
-                        .targetHighlight(rect: nil, label: nil, locked: false, windowID: winContext?.windowID, pid: winContext?.pid)
+                        .targetHighlight(rect: nil, label: nil, locked: false, windowID: winContext?.windowID, pid: winContext?.pid),
+                        sessionKey: sk
                     )
                 }
             }
