@@ -269,6 +269,7 @@ public final class UnixSocketIPC: @unchecked Sendable {
         "block-app",
         "bill",
         "bills",
+        "config",
         "session_finish",
         "reset_safety"
     ]
@@ -404,17 +405,46 @@ public final class UnixSocketIPC: @unchecked Sendable {
         preferDaemon: Bool = true
     ) -> IPCResponse {
         var request = rawRequest
-        if request.command != "hud_event" && (request.agentName == nil || request.modelName == nil) {
-            let detected = SessionBillingManager.shared.detectCurrentOperator(
-                explicitAgent: request.agentName,
-                explicitModel: request.modelName
-            )
-            if request.agentName == nil { request.agentName = detected.agentName }
-            if request.modelName == nil { request.modelName = detected.modelName }
+        if request.command != "hud_event" {
+            if request.sessionId == nil,
+               let envSid = ProcessInfo.processInfo.environment["CUX_SESSION_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !envSid.isEmpty {
+                request.sessionId = envSid
+            }
+            if let rawAgent = request.agentName, !rawAgent.isEmpty {
+                request.agentName = SessionBillingManager.normalizeAgentDisplayName(rawAgent)
+            }
+            if request.agentName == nil || request.modelName == nil {
+                let detected = SessionBillingManager.shared.detectCurrentOperator(
+                    explicitAgent: request.agentName,
+                    explicitModel: request.modelName
+                )
+                if request.agentName == nil {
+                    request.agentName = SessionBillingManager.normalizeAgentDisplayName(detected.agentName)
+                }
+                if request.modelName == nil && !detected.modelName.isEmpty {
+                    request.modelName = detected.modelName
+                }
+            }
+            if request.clientPid == nil {
+                request.clientPid = getpid()
+            }
             if var innerSteps = request.steps, !innerSteps.isEmpty {
                 for idx in innerSteps.indices {
-                    if innerSteps[idx].agentName == nil { innerSteps[idx].agentName = request.agentName }
-                    if innerSteps[idx].modelName == nil { innerSteps[idx].modelName = request.modelName }
+                    if let stepAgent = innerSteps[idx].agentName, !stepAgent.isEmpty {
+                        innerSteps[idx].agentName = SessionBillingManager.normalizeAgentDisplayName(stepAgent)
+                    } else {
+                        innerSteps[idx].agentName = request.agentName
+                    }
+                    if innerSteps[idx].modelName == nil || innerSteps[idx].modelName?.isEmpty == true {
+                        innerSteps[idx].modelName = request.modelName
+                    }
+                    if innerSteps[idx].sessionId == nil {
+                        innerSteps[idx].sessionId = request.sessionId
+                    }
+                    if innerSteps[idx].clientPid == nil {
+                        innerSteps[idx].clientPid = request.clientPid
+                    }
                 }
                 request.steps = innerSteps
             }

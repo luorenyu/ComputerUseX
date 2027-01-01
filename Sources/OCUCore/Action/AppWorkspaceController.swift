@@ -426,7 +426,62 @@ public final class AppWorkspaceController: @unchecked Sendable {
         return false
     }
 
+    public static func resolveUpdatedWindowFrame(
+        current: ScreenRect,
+        x: Double?,
+        y: Double?,
+        width: Double?,
+        height: Double?
+    ) -> ScreenRect {
+        ScreenRect(
+            x: x ?? current.x,
+            y: y ?? current.y,
+            width: width ?? current.width,
+            height: height ?? current.height
+        )
+    }
+
+    public static func parseAppsFrameFlags(
+        resizeFlag: String?,
+        xFlag: String?,
+        yFlag: String?,
+        widthFlag: String?,
+        heightFlag: String?
+    ) -> (x: Double?, y: Double?, width: Double?, height: Double?) {
+        var rx: Double? = nil
+        var ry: Double? = nil
+        var rw: Double? = nil
+        var rh: Double? = nil
+        if let resizeStr = resizeFlag {
+            let nums = resizeStr.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+            if nums.count == 4 {
+                rx = nums[0]; ry = nums[1]; rw = nums[2]; rh = nums[3]
+            }
+        }
+        if let s = xFlag, let v = Double(s.trimmingCharacters(in: .whitespaces)) { rx = v }
+        if let s = yFlag, let v = Double(s.trimmingCharacters(in: .whitespaces)) { ry = v }
+        if let s = widthFlag, let v = Double(s.trimmingCharacters(in: .whitespaces)) { rw = v }
+        if let s = heightFlag, let v = Double(s.trimmingCharacters(in: .whitespaces)) { rh = v }
+        return (rx, ry, rw, rh)
+    }
+
     public func setFocusedWindowFrame(appName: String? = nil, rect: ScreenRect) throws -> ActionOutcome {
+        try setFocusedWindowFrame(
+            appName: appName,
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height
+        )
+    }
+
+    public func setFocusedWindowFrame(
+        appName: String? = nil,
+        x: Double?,
+        y: Double?,
+        width: Double?,
+        height: Double?
+    ) throws -> ActionOutcome {
         let startTime = Date()
         let workspace = NSWorkspace.shared
         let targetApp: NSRunningApplication?
@@ -449,32 +504,107 @@ public final class AppWorkspaceController: @unchecked Sendable {
             )
         }
 
-        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        let pid = app.processIdentifier
+        let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, 0.5)
+
+        var resolvedWindow: AXUIElement? = nil
         var winRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
-              let windowObj = winRef else {
+        if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+           let obj = winRef, CFGetTypeID(obj) == AXUIElementGetTypeID() {
+            resolvedWindow = (obj as! AXUIElement)
+        } else if AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute as CFString, &winRef) == .success,
+                  let obj = winRef, CFGetTypeID(obj) == AXUIElementGetTypeID() {
+            resolvedWindow = (obj as! AXUIElement)
+        } else if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winRef) == .success,
+                  let wins = winRef as? [AXUIElement] {
+            resolvedWindow = wins.first(where: { w in
+                var minRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(w, kAXMinimizedAttribute as CFString, &minRef) == .success,
+                   let isMin = minRef as? Bool {
+                    return !isMin
+                }
+                return true
+            }) ?? wins.first
+        }
+
+        guard let axWindow = resolvedWindow else {
             throw OCUError(
                 code: .actionFailed,
-                message: "Could not obtain focused AXWindow for '\(app.localizedName ?? "")'.",
+                message: "Could not obtain window AXElement for '\(app.localizedName ?? "")'.",
                 recoveryHint: "Ensure Accessibility permission is granted and the app has an open window."
             )
         }
 
-        let axWindow = windowObj as! AXUIElement
-        var pt = CGPoint(x: rect.x, y: rect.y)
-        var sz = CGSize(x: rect.width, y: rect.height)
-        if let posVal = AXValueCreate(.cgPoint, &pt) {
-            AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, posVal)
+        func readWindowFrame(_ window: AXUIElement) -> ScreenRect? {
+            var posRef: CFTypeRef?
+            var sizeRef: CFTypeRef?
+            var pt = CGPoint.zero
+            var sz = CGSize.zero
+            let gotPos = AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &posRef) == .success &&
+                posRef.map { AXValueGetValue($0 as! AXValue, .cgPoint, &pt) } == true
+            let gotSize = AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeRef) == .success &&
+                sizeRef.map { AXValueGetValue($0 as! AXValue, .cgSize, &sz) } == true
+            if gotPos && gotSize {
+                return ScreenRect(x: Double(pt.x), y: Double(pt.y), width: Double(sz.width), height: Double(sz.height))
+            }
+            return nil
         }
-        if let sizeVal = AXValueCreate(.cgSize, &sz) {
-            AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeVal)
+
+        let currentFrame = readWindowFrame(axWindow)
+            ?? currentWindowsByPID()[pid]?.first?.frame
+            ?? PermissionManager.shared.mainScreenBounds()
+        let desiredFrame = Self.resolveUpdatedWindowFrame(
+            current: currentFrame,
+            x: x,
+            y: y,
+            width: width,
+            height: height
+        )
+
+        let wantsMove = (x != nil || y != nil)
+        let wantsResize = (width != nil || height != nil)
+
+        if wantsMove {
+            var pt = CGPoint(x: desiredFrame.x, y: desiredFrame.y)
+            if let posVal = AXValueCreate(.cgPoint, &pt) {
+                AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, posVal)
+            }
+        }
+        if wantsResize {
+            var sz = CGSize(x: desiredFrame.width, y: desiredFrame.height)
+            if let sizeVal = AXValueCreate(.cgSize, &sz) {
+                AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeVal)
+            }
+        }
+
+        let actualFrame = readWindowFrame(axWindow) ?? desiredFrame
+        let wid = AXScanner.shared.cgWindowID(for: axWindow)
+            ?? UInt32(currentWindowsByPID()[pid]?.first?.windowId ?? 0)
+        if wid > 0 {
+            let appDisplayName = app.localizedName ?? appName ?? "Window"
+            MouseController.shared.saveTargetContext(
+                pid: pid,
+                windowID: wid,
+                bounds: actualFrame,
+                appName: appDisplayName
+            )
+            KillSwitchMonitor.shared.emitHUDEvent(
+                .pipTargetWindow(
+                    pid: pid,
+                    windowID: wid,
+                    appName: appDisplayName,
+                    windowTitle: nil,
+                    windowBounds: actualFrame
+                )
+            )
         }
 
         return ActionOutcome(
-            action: "resize_window",
+            action: wantsResize ? "resize_window" : "move_window",
             targetDescription: app.localizedName ?? "Window",
-            point: rect.center,
-            details: "frame=(\(Int(rect.x)), \(Int(rect.y)), \(Int(rect.width))x\(Int(rect.height)))",
+            point: actualFrame.center,
+            details: "frame=(\(Int(actualFrame.x)), \(Int(actualFrame.y)), \(Int(actualFrame.width))x\(Int(actualFrame.height))), background=true",
             elapsedMs: Int(Date().timeIntervalSince(startTime) * 1000)
         )
     }

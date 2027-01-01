@@ -88,7 +88,8 @@ public enum PostActionVerifier {
         postState: LightweightProbeState?,
         diff: PostActionDiffResult? = nil,
         frameChanged: Bool? = nil,
-        refused: Bool = false
+        refused: Bool = false,
+        diffDeferred: Bool = false
     ) -> (status: ActionVerificationStatus, reason: String) {
         if refused {
             return (.refused, "Action refused by safety or scope guard before side effects.")
@@ -166,9 +167,16 @@ public enum PostActionVerifier {
 
         if let post = postState, post.probeSucceeded {
             // AX probe succeeded and observed zero state/focus/value/diff deltas.
+            if diffDeferred && frameChanged == nil && diff == nil {
+                return (.delivered, "Dispatched; full AX diff deferred to batch trailing_diff.")
+            }
             if frameChanged == false || (diff != nil && !diff!.uiChanged) || preState?.probeSucceeded == true {
                 return (.suspectedNoop, "Lightweight AX/window probe succeeded but observed no UI, focus, or value change.")
             }
+        }
+
+        if diffDeferred {
+            return (.delivered, "Dispatched; full AX diff deferred to batch trailing_diff.")
         }
 
         if trustedNativeDispatch {

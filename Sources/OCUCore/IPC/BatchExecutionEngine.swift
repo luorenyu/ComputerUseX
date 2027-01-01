@@ -490,13 +490,15 @@ public final class BatchExecutionEngine: @unchecked Sendable {
         }
 
         // Phase B: Sequential execution with mid-batch circuit breaker
-        ActionVisualChoreographer.shared.beginBatch()
-        defer { ActionVisualChoreographer.shared.endBatch() }
+        let sessionKey = ExecutionSessionContext.currentSessionKey ?? SessionBillingManager.resolveSessionKey(for: request)
+        ActionVisualChoreographer.shared.beginBatch(sessionKey: sessionKey)
+        defer { ActionVisualChoreographer.shared.endBatch(sessionKey: sessionKey) }
 
-        let baselineSnap = baselineSnapshotProvider?(request) ?? snapshotStore.currentSnapshot()
+        let baselineSnap = baselineSnapshotProvider?(request) ?? snapshotStore.currentSnapshot(forSession: sessionKey)
         let baselineEnv = environmentBaselineProvider?(baselineSnap) ?? Self.captureLiveEnvironmentBaseline(from: baselineSnap)
         let runner = stepExecutor ?? { req, isDaemon in OCUCommandExecutor.shared.execute(req, isDaemonContext: isDaemon) }
         let trailingDiffEnabled = request.trailingDiff ?? true
+        let batchStopOnNoop = request.stopOnNoop ?? false
 
         var outcomes: [ActionOutcome] = []
         var stepReports: [BatchStepReport] = []
@@ -512,8 +514,28 @@ public final class BatchExecutionEngine: @unchecked Sendable {
             if step.focus == nil { step.focus = request.focus }
             if step.confirm == nil { step.confirm = request.confirm }
             if step.snapshotId == nil { step.snapshotId = request.snapshotId }
-            if step.agentName == nil { step.agentName = request.agentName }
-            if step.modelName == nil { step.modelName = request.modelName }
+            if let outerAgent = request.agentName, !outerAgent.isEmpty {
+                let normOuter = SessionBillingManager.normalizeAgentDisplayName(outerAgent)
+                if let stepAgent = step.agentName, !stepAgent.isEmpty {
+                    step.agentName = SessionBillingManager.normalizeAgentDisplayName(stepAgent)
+                } else {
+                    step.agentName = normOuter
+                }
+            } else if let stepAgent = step.agentName, !stepAgent.isEmpty {
+                step.agentName = SessionBillingManager.normalizeAgentDisplayName(stepAgent)
+            }
+            if step.modelName == nil || step.modelName?.isEmpty == true {
+                step.modelName = request.modelName
+            }
+            if step.sessionId == nil { step.sessionId = request.sessionId }
+            if step.clientPid == nil { step.clientPid = request.clientPid }
+
+            let stepStopOnNoop = step.stopOnNoop ?? batchStopOnNoop
+            if trailingDiffEnabled && !stepStopOnNoop {
+                step.skipPostActionDiff = true
+            } else if step.skipPostActionDiff == nil {
+                step.skipPostActionDiff = false
+            }
 
             let stepStart = Date()
             let stepResp = runner(step, isDaemonContext)

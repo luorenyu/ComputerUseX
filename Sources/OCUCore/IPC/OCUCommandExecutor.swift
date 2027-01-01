@@ -15,74 +15,154 @@ public final class OCUCommandExecutor: @unchecked Sendable {
 
     private init() {}
 
-    public func execute(_ request: IPCRequest, isDaemonContext: Bool = false) -> IPCResponse {
-        SessionBillingManager.shared.notifyCommandStarting(request: request)
-        let startTime = Date()
-        let response = executeCore(request, isDaemonContext: isDaemonContext)
-        let elapsedMs = Int(Date().timeIntervalSince(startTime) * 1000)
-        if response.ok {
-            SessionBillingManager.shared.recordCommandUsage(
-                request: request,
-                response: response,
-                elapsedMs: elapsedMs
-            )
+    public func execute(_ rawRequest: IPCRequest, isDaemonContext: Bool = false) -> IPCResponse {
+        var request = rawRequest
+        if let rawAgent = request.agentName, !rawAgent.isEmpty {
+            request.agentName = SessionBillingManager.normalizeAgentDisplayName(rawAgent)
         }
-        return response
+        let sessionKey = ExecutionSessionContext.currentSessionKey
+            ?? SessionBillingManager.resolveSessionKey(for: request, resolvedAgentName: request.agentName)
+        return ExecutionSessionContext.withSession(
+            sessionKey,
+            agentName: request.agentName,
+            modelName: request.modelName
+        ) {
+            CommandConcurrencyCoordinator.shared.withLock(for: request, sessionKey: sessionKey) {
+                SessionBillingManager.shared.notifyCommandStarting(request: request, sessionKey: sessionKey)
+                let startTime = Date()
+                let response = executeCore(request, isDaemonContext: isDaemonContext, sessionKey: sessionKey)
+                let elapsedMs = Int(Date().timeIntervalSince(startTime) * 1000)
+                if response.ok {
+                    SessionBillingManager.shared.recordCommandUsage(
+                        request: request,
+                        response: response,
+                        elapsedMs: elapsedMs,
+                        sessionKey: sessionKey
+                    )
+                }
+                return response
+            }
+        }
     }
 
-    private func executeCore(_ request: IPCRequest, isDaemonContext: Bool = false) -> IPCResponse {
-        let currentSnap = ElementSnapshotStore.shared.currentSnapshot()
+    private func applyFocusReceipt(_ receipt: FocusReceipt, to response: inout IPCResponse) {
+        if var out = response.outcome {
+            out.frontmostAppBefore = receipt.frontmostAppBefore
+            out.frontmostAppAfter = receipt.frontmostAppAfter
+            out.focusStolen = receipt.focusStolen
+            out.spaceSwitched = receipt.spaceSwitched
+            if var r = out.refusal {
+                r.frontmostAppBefore = receipt.frontmostAppBefore
+                r.frontmostAppAfter = receipt.frontmostAppAfter
+                r.focusStolen = receipt.focusStolen
+                r.spaceSwitched = receipt.spaceSwitched
+                out.refusal = r
+            }
+            response.outcome = out
+        }
+        if var refusal = response.refusal {
+            refusal.frontmostAppBefore = receipt.frontmostAppBefore
+            refusal.frontmostAppAfter = receipt.frontmostAppAfter
+            refusal.focusStolen = receipt.focusStolen
+            refusal.spaceSwitched = receipt.spaceSwitched
+            response.refusal = refusal
+        }
+        if var err = response.error, var refusal = err.refusal {
+            refusal.frontmostAppBefore = receipt.frontmostAppBefore
+            refusal.frontmostAppAfter = receipt.frontmostAppAfter
+            refusal.focusStolen = receipt.focusStolen
+            refusal.spaceSwitched = receipt.spaceSwitched
+            err.refusal = refusal
+            response.error = err
+        }
+    }
+
+    private func executeCore(_ request: IPCRequest, isDaemonContext: Bool = false, sessionKey: String) -> IPCResponse {
+        let currentSnap = ElementSnapshotStore.shared.currentSnapshot(forSession: sessionKey)
         let initialPid = currentSnap?.activePid
         let initialWid = request.windowID ?? currentSnap?.windowID
         let preContext = UILearningTelemetry.shared.capturePreContext(
             for: request,
             currentSnapshot: currentSnap
         )
-        SpaceFocusMonitor.shared.beginCommand(
+        let focusToken = SpaceFocusMonitor.shared.beginCommandContext(
             request.command,
             targetPid: initialPid,
             targetWindowID: initialWid
         )
+        defer { SpaceFocusMonitor.shared.endCommandContext(focusToken) }
         var telemetry = CommandTelemetryState(
             cmdStart: Date(),
             initialPid: initialPid,
             initialWid: initialWid
         )
 
-        do {
-            let response = try dispatchCommand(request, isDaemonContext: isDaemonContext, telemetry: &telemetry)
-            recordSuccessTelemetry(request: request, preContext: preContext, response: response, telemetry: telemetry)
-            return response
-        } catch let ocuErr as OCUError {
-            recordErrorTelemetry(request: request, preContext: preContext, error: ocuErr, cmdStart: telemetry.cmdStart)
-            let refusedOutcome: ActionOutcome? = ocuErr.refusalCode.map { rc in
-                ActionOutcome(
-                    success: false,
-                    action: request.command,
-                    targetDescription: request.target ?? request.keys ?? request.app ?? "-",
-                    details: ocuErr.message,
-                    elapsedMs: Int(Date().timeIntervalSince(telemetry.cmdStart) * 1000),
-                    verificationStatus: .refused,
-                    verificationReason: ocuErr.message,
-                    refusalCode: rc,
-                    refusal: ocuErr.refusal
+        return ExecutionSessionContext.withFocusToken(focusToken) {
+            do {
+                var response = try dispatchCommand(request, isDaemonContext: isDaemonContext, telemetry: &telemetry)
+                let receipt = SpaceFocusMonitor.shared.captureReceipt(
+                    for: focusToken,
+                    targetPid: initialPid,
+                    targetWindowID: initialWid
                 )
+                applyFocusReceipt(receipt, to: &response)
+                recordSuccessTelemetry(request: request, preContext: preContext, response: response, telemetry: telemetry, receipt: receipt, sessionKey: sessionKey)
+                return response
+            } catch let ocuErr as OCUError {
+                let receipt = SpaceFocusMonitor.shared.captureReceipt(
+                    for: focusToken,
+                    targetPid: initialPid,
+                    targetWindowID: initialWid
+                )
+                recordErrorTelemetry(request: request, preContext: preContext, error: ocuErr, cmdStart: telemetry.cmdStart, receipt: receipt, sessionKey: sessionKey)
+                var enrichedErr = ocuErr
+                if var r = enrichedErr.refusal {
+                    r.frontmostAppBefore = receipt.frontmostAppBefore
+                    r.frontmostAppAfter = receipt.frontmostAppAfter
+                    r.focusStolen = receipt.focusStolen
+                    r.spaceSwitched = receipt.spaceSwitched
+                    enrichedErr.refusal = r
+                }
+                let refusedOutcome: ActionOutcome? = enrichedErr.refusalCode.map { rc in
+                    ActionOutcome(
+                        success: false,
+                        action: request.command,
+                        targetDescription: request.target ?? request.keys ?? request.app ?? "-",
+                        details: enrichedErr.message,
+                        elapsedMs: Int(Date().timeIntervalSince(telemetry.cmdStart) * 1000),
+                        verificationStatus: .refused,
+                        verificationReason: enrichedErr.message,
+                        refusalCode: rc,
+                        refusal: enrichedErr.refusal,
+                        frontmostAppBefore: receipt.frontmostAppBefore,
+                        frontmostAppAfter: receipt.frontmostAppAfter,
+                        focusStolen: receipt.focusStolen,
+                        spaceSwitched: receipt.spaceSwitched
+                    )
+                }
+                var resp = IPCResponse(
+                    id: request.id,
+                    ok: false,
+                    outcome: refusedOutcome,
+                    refusal: enrichedErr.refusal,
+                    error: enrichedErr
+                )
+                applyFocusReceipt(receipt, to: &resp)
+                return resp
+            } catch {
+                let receipt = SpaceFocusMonitor.shared.captureReceipt(
+                    for: focusToken,
+                    targetPid: initialPid,
+                    targetWindowID: initialWid
+                )
+                let wrapped = OCUError(
+                    code: .actionFailed,
+                    message: error.localizedDescription,
+                    recoveryHint: "Run 'cux doctor' to verify permissions and system health."
+                )
+                recordErrorTelemetry(request: request, preContext: preContext, error: wrapped, cmdStart: telemetry.cmdStart, receipt: receipt, sessionKey: sessionKey)
+                return IPCResponse(id: request.id, ok: false, error: wrapped)
             }
-            return IPCResponse(
-                id: request.id,
-                ok: false,
-                outcome: refusedOutcome,
-                refusal: ocuErr.refusal,
-                error: ocuErr
-            )
-        } catch {
-            let wrapped = OCUError(
-                code: .actionFailed,
-                message: error.localizedDescription,
-                recoveryHint: "Run 'cux doctor' to verify permissions and system health."
-            )
-            recordErrorTelemetry(request: request, preContext: preContext, error: wrapped, cmdStart: telemetry.cmdStart)
-            return IPCResponse(id: request.id, ok: false, error: wrapped)
         }
     }
 
@@ -90,10 +170,11 @@ public final class OCUCommandExecutor: @unchecked Sendable {
         request: IPCRequest,
         preContext: CommandPreExecutionContext,
         response: IPCResponse,
-        telemetry: CommandTelemetryState
+        telemetry: CommandTelemetryState,
+        receipt: FocusReceipt,
+        sessionKey: String
     ) {
         let elapsedMs = Int(Date().timeIntervalSince(telemetry.cmdStart) * 1000)
-        let flags = SpaceFocusMonitor.shared.currentCommandFlags()
         UILearningTelemetry.shared.recordCommand(
             request: request,
             preContext: preContext,
@@ -104,8 +185,9 @@ public final class OCUCommandExecutor: @unchecked Sendable {
             postActionDiff: telemetry.capturedDiff,
             error: nil,
             elapsedMs: elapsedMs,
-            spaceSwitched: flags.spaceSwitched,
-            focusStolen: flags.focusStolen
+            spaceSwitched: receipt.spaceSwitched,
+            focusStolen: receipt.focusStolen,
+            sessionKey: sessionKey
         )
     }
 
@@ -113,10 +195,11 @@ public final class OCUCommandExecutor: @unchecked Sendable {
         request: IPCRequest,
         preContext: CommandPreExecutionContext,
         error err: OCUError,
-        cmdStart: Date
+        cmdStart: Date,
+        receipt: FocusReceipt,
+        sessionKey: String
     ) {
         let elapsedMs = Int(Date().timeIntervalSince(cmdStart) * 1000)
-        let flags = SpaceFocusMonitor.shared.currentCommandFlags()
         UILearningTelemetry.shared.recordCommand(
             request: request,
             preContext: preContext,
@@ -126,8 +209,9 @@ public final class OCUCommandExecutor: @unchecked Sendable {
             postActionDiff: nil,
             error: err,
             elapsedMs: elapsedMs,
-            spaceSwitched: flags.spaceSwitched,
-            focusStolen: flags.focusStolen
+            spaceSwitched: receipt.spaceSwitched,
+            focusStolen: receipt.focusStolen,
+            sessionKey: sessionKey
         )
         if UILearningTelemetry.shared.shouldTrack(command: request.command) {
             AuditAndSecurityGuard.shared.recordAudit(AuditRecord(
@@ -223,6 +307,8 @@ public final class OCUCommandExecutor: @unchecked Sendable {
             )
         case "bill", "bills", "session_finish":
             return handleBill(request)
+        case "config":
+            return try handleConfig(request)
         case "wait":
             let outcome = try AppWorkspaceController.shared.waitForCondition(
                 text: request.text,
@@ -253,6 +339,7 @@ public final class OCUCommandExecutor: @unchecked Sendable {
     }
 
     private func handleStatus(_ request: IPCRequest, isDaemonContext: Bool) -> IPCResponse {
+        let cfg = AuditAndSecurityGuard.shared.loadConfig()
         var status = PermissionManager.shared.currentStatus(
             daemonConnected: isDaemonContext || UnixSocketIPC.isDaemonReachable(),
             socketPath: UnixSocketIPC.defaultSocketPath
@@ -262,7 +349,41 @@ public final class OCUCommandExecutor: @unchecked Sendable {
             explicitAgent: request.agentName,
             explicitModel: request.modelName
         )
+        status.pipLayoutMode = cfg.pipLayoutMode
+        status.pipWindowWidth = cfg.pipWindowWidth
         return IPCResponse(id: request.id, ok: true, status: status)
+    }
+
+    private func handleConfig(_ request: IPCRequest) throws -> IPCResponse {
+        var parsedLayout: PiPLayoutMode? = request.pipLayoutMode
+        if parsedLayout == nil, let rawRole = request.role?.trimmingCharacters(in: .whitespacesAndNewlines), !rawRole.isEmpty {
+            guard let mode = PiPLayoutMode.parse(rawRole) else {
+                throw OCUError(
+                    code: .invalidArguments,
+                    message: "Invalid pip_layout_mode '\(rawRole)'.",
+                    recoveryHint: "Use one of: stacked, tabbed, grid2x2."
+                )
+            }
+            parsedLayout = mode
+        }
+        let requestedWidth = request.pipWindowWidth ?? request.width
+        let updatedCfg: OCUSecurityConfig
+        if parsedLayout != nil || requestedWidth != nil {
+            updatedCfg = AuditAndSecurityGuard.shared.updatePiPSettings(
+                layoutMode: parsedLayout,
+                windowWidth: requestedWidth,
+                emitHUD: true
+            )
+        } else {
+            updatedCfg = AuditAndSecurityGuard.shared.loadConfig()
+        }
+        let outcome = ActionOutcome(
+            action: (parsedLayout != nil || requestedWidth != nil) ? "config_update" : "config_read",
+            targetDescription: "pip_layout_mode=\(updatedCfg.pipLayoutMode.rawValue), pip_window_width=\(Int(updatedCfg.pipWindowWidth))",
+            details: "config_file=\(AuditAndSecurityGuard.shared.configFileURL.path)",
+            elapsedMs: 1
+        )
+        return IPCResponse(id: request.id, ok: true, outcome: outcome, config: updatedCfg)
     }
 
     private func handleApps(_ request: IPCRequest) throws -> IPCResponse {
@@ -283,15 +404,18 @@ public final class OCUCommandExecutor: @unchecked Sendable {
             return IPCResponse(id: request.id, ok: true, outcome: outcome)
         }
         if let appTarget = request.app, !appTarget.isEmpty {
-            if let x = request.x, let y = request.y, let w = request.width, let h = request.height {
+            if request.x != nil || request.y != nil || request.width != nil || request.height != nil {
                 let outcome = try AppWorkspaceController.shared.setFocusedWindowFrame(
                     appName: appTarget,
-                    rect: ScreenRect(x: x, y: y, width: w, height: h)
+                    x: request.x,
+                    y: request.y,
+                    width: request.width,
+                    height: request.height
                 )
                 AuditAndSecurityGuard.shared.recordAudit(AuditRecord(
                     command: "apps",
                     app: appTarget,
-                    target: "resize",
+                    target: outcome.action,
                     point: outcome.point,
                     success: true,
                     details: outcome.details,
@@ -436,7 +560,10 @@ public final class OCUCommandExecutor: @unchecked Sendable {
         return IPCResponse(id: request.id, ok: true, snapshot: snap)
     }
 
-    private func capturePostActionDiff(telemetry: inout CommandTelemetryState, appendZeroDelta: Bool = false, outcome: inout ActionOutcome) {
+    private func capturePostActionDiff(request: IPCRequest, telemetry: inout CommandTelemetryState, appendZeroDelta: Bool = false, outcome: inout ActionOutcome) {
+        if request.skipPostActionDiff == true {
+            return
+        }
         if let frameResult = ElementSnapshotStore.shared.computePostActionDiffFrameFirst() {
             telemetry.capturedFrameMetrics = frameResult.metrics
             telemetry.capturedDiff = frameResult.diff
@@ -475,7 +602,7 @@ public final class OCUCommandExecutor: @unchecked Sendable {
             expectedSnapshotId: request.snapshotId,
             expectedNavEpoch: request.expectedNavEpoch
         )
-        capturePostActionDiff(telemetry: &telemetry, appendZeroDelta: true, outcome: &outcome)
+        capturePostActionDiff(request: request, telemetry: &telemetry, appendZeroDelta: true, outcome: &outcome)
         let postProbe = PostActionVerifier.captureLightweightProbe(
             pid: MouseController.shared.lastResolvedTargetContext?.pid ?? telemetry.initialPid,
             windowID: MouseController.shared.lastResolvedTargetContext?.windowID ?? telemetry.initialWid,
@@ -487,7 +614,8 @@ public final class OCUCommandExecutor: @unchecked Sendable {
             preState: preProbe,
             postState: postProbe,
             diff: telemetry.capturedDiff,
-            frameChanged: telemetry.capturedFrameMetrics?.changed
+            frameChanged: telemetry.capturedFrameMetrics?.changed,
+            diffDeferred: request.skipPostActionDiff == true
         )
         outcome.verificationStatus = classification.status
         outcome.verificationReason = classification.reason
@@ -543,8 +671,12 @@ public final class OCUCommandExecutor: @unchecked Sendable {
             focus: request.focus ?? false
         )
         if targetRect != nil {
+            let sk = ExecutionSessionContext.currentSessionKey
             DispatchQueue.global().asyncAfter(deadline: .now() + 0.35) {
-                KillSwitchMonitor.shared.emitHUDEvent(.targetHighlight(rect: nil, label: nil, locked: false, windowID: nil, pid: targetPid))
+                KillSwitchMonitor.shared.emitHUDEvent(
+                    .targetHighlight(rect: nil, label: nil, locked: false, windowID: nil, pid: targetPid),
+                    sessionKey: sk
+                )
             }
         }
         let outcome = ActionOutcome(
@@ -589,7 +721,7 @@ public final class OCUCommandExecutor: @unchecked Sendable {
             expectedSnapshotId: request.snapshotId,
             expectedNavEpoch: request.expectedNavEpoch
         )
-        capturePostActionDiff(telemetry: &telemetry, outcome: &outcome)
+        capturePostActionDiff(request: request, telemetry: &telemetry, outcome: &outcome)
         if outcome.verificationStatus == nil {
             let postProbe = PostActionVerifier.captureLightweightProbe(
                 pid: MouseController.shared.lastResolvedTargetContext?.pid ?? telemetry.initialPid,
@@ -603,7 +735,8 @@ public final class OCUCommandExecutor: @unchecked Sendable {
                 preState: preProbe,
                 postState: postProbe,
                 diff: telemetry.capturedDiff,
-                frameChanged: telemetry.capturedFrameMetrics?.changed
+                frameChanged: telemetry.capturedFrameMetrics?.changed,
+                diffDeferred: request.skipPostActionDiff == true
             )
             outcome.verificationStatus = classification.status
             outcome.verificationReason = classification.reason
@@ -638,7 +771,7 @@ public final class OCUCommandExecutor: @unchecked Sendable {
             virtualCursor: request.virtualCursor,
             focus: request.focus ?? false
         )
-        capturePostActionDiff(telemetry: &telemetry, outcome: &outcome)
+        capturePostActionDiff(request: request, telemetry: &telemetry, outcome: &outcome)
         let postProbe = PostActionVerifier.captureLightweightProbe(
             pid: MouseController.shared.lastResolvedTargetContext?.pid ?? telemetry.initialPid,
             windowID: MouseController.shared.lastResolvedTargetContext?.windowID ?? telemetry.initialWid
@@ -649,7 +782,8 @@ public final class OCUCommandExecutor: @unchecked Sendable {
             preState: preProbe,
             postState: postProbe,
             diff: telemetry.capturedDiff,
-            frameChanged: telemetry.capturedFrameMetrics?.changed
+            frameChanged: telemetry.capturedFrameMetrics?.changed,
+            diffDeferred: request.skipPostActionDiff == true
         )
         outcome.verificationStatus = classification.status
         outcome.verificationReason = classification.reason
@@ -676,7 +810,7 @@ public final class OCUCommandExecutor: @unchecked Sendable {
             focus: request.focus ?? false,
             expectedSnapshotId: request.snapshotId
         )
-        capturePostActionDiff(telemetry: &telemetry, outcome: &outcome)
+        capturePostActionDiff(request: request, telemetry: &telemetry, outcome: &outcome)
         let postProbe = PostActionVerifier.captureLightweightProbe(
             pid: MouseController.shared.lastResolvedTargetContext?.pid ?? telemetry.initialPid,
             windowID: MouseController.shared.lastResolvedTargetContext?.windowID ?? telemetry.initialWid
@@ -687,7 +821,8 @@ public final class OCUCommandExecutor: @unchecked Sendable {
             preState: preProbe,
             postState: postProbe,
             diff: telemetry.capturedDiff,
-            frameChanged: telemetry.capturedFrameMetrics?.changed
+            frameChanged: telemetry.capturedFrameMetrics?.changed,
+            diffDeferred: request.skipPostActionDiff == true
         )
         outcome.verificationStatus = classification.status
         outcome.verificationReason = classification.reason
@@ -815,7 +950,7 @@ public final class OCUCommandExecutor: @unchecked Sendable {
             windowBounds: winCtx?.bounds,
             virtualCursor: isVirtual
         ) {
-            AXScanner.shared.performSecondaryAction(ref: el.ref, actionName: actionName)
+            AXScanner.shared.performSecondaryAction(ref: el.ref, actionName: actionName, pid: el.pid)
         }
         guard ok else {
             throw OCUError(
@@ -1037,11 +1172,12 @@ public final class OCUCommandExecutor: @unchecked Sendable {
     }
 
     private func handleBill(_ request: IPCRequest) -> IPCResponse {
+        let sk = ExecutionSessionContext.currentSessionKey ?? SessionBillingManager.resolveSessionKey(for: request, resolvedAgentName: request.agentName)
         if request.submit == true || request.command == "session_finish" {
-            if let finalized = SessionBillingManager.shared.finalizeCurrentSessionIfActive() {
+            if let finalized = SessionBillingManager.shared.finalizeSessionIfActive(sessionKey: sk, agentName: request.agentName) {
                 return IPCResponse(id: request.id, ok: true, bill: finalized)
-            } else if let latest = SessionBillingManager.shared.currentOrLatestBill() {
-                KillSwitchMonitor.shared.emitHUDEvent(.sessionBillCompleted(latest))
+            } else if let latest = SessionBillingManager.shared.currentOrLatestBill(sessionKey: sk, agentName: request.agentName) {
+                KillSwitchMonitor.shared.emitHUDEvent(.sessionBillCompleted(latest), sessionKey: sk)
                 return IPCResponse(id: request.id, ok: true, bill: latest)
             }
         }
@@ -1049,7 +1185,7 @@ public final class OCUCommandExecutor: @unchecked Sendable {
             let recent = SessionBillingManager.shared.recentBills(limit: request.clickCount ?? 10)
             return IPCResponse(id: request.id, ok: true, bill: recent.last, bills: recent)
         }
-        if let current = SessionBillingManager.shared.currentOrLatestBill() {
+        if let current = SessionBillingManager.shared.currentOrLatestBill(sessionKey: sk, agentName: request.agentName) {
             if request.focus == true {
                 KillSwitchMonitor.shared.emitHUDEvent(.statusPill(title: "__OPEN_DASHBOARD_HISTORY__", subtitle: nil))
             }

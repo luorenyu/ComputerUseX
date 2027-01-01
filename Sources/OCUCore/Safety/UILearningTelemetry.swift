@@ -443,17 +443,28 @@ public final class UILearningTelemetry: @unchecked Sendable {
     private let lock = NSLock()
     private let baseDirectoryOverride: URL?
 
-    // Continuous-operation session state (protected by `lock`)
-    private var lastCommandDate: Date? = nil
-    private var lastCommandProvidedDiff: Bool = false
-    private var lastSnapshotSignature: String? = nil
-    private var consecutiveUnchangedSnapshots: Int = 0
-    private var activeScreenSignature: String? = nil
-    private var sameScreenStreak: Int = 0
-    private var lastTargetKey: String? = nil
-    private var lastTargetDate: Date? = nil
-    private var repeatedTargetStreak: Int = 0
+    private struct SessionTelemetryState {
+        var lastCommandDate: Date? = nil
+        var lastCommandProvidedDiff: Bool = false
+        var lastSnapshotSignature: String? = nil
+        var consecutiveUnchangedSnapshots: Int = 0
+        var activeScreenSignature: String? = nil
+        var sameScreenStreak: Int = 0
+        var lastTargetKey: String? = nil
+        var lastTargetDate: Date? = nil
+        var repeatedTargetStreak: Int = 0
+    }
+
+    // Per-session continuous-operation state (protected by `lock`)
+    private var stateBySession: [String: SessionTelemetryState] = [:]
     private var cachedKnowledge: UIKnowledgeStore? = nil
+
+    private func resolvedSessionKey(explicit: String?, request: IPCRequest? = nil) -> String {
+        if let explicit, !explicit.isEmpty { return explicit }
+        if let ctx = ExecutionSessionContext.currentSessionKey, !ctx.isEmpty { return ctx }
+        if let req = request { return SessionBillingManager.resolveSessionKey(for: req) }
+        return "default"
+    }
 
     private static let ignoredCommands: Set<String> = [
         "status", "hud_event", "audit", "insights", "bill", "bills",
@@ -502,12 +513,26 @@ public final class UILearningTelemetry: @unchecked Sendable {
         )
 
         var matchedEl: UIElementRef? = nil
+        var parsedRefToken: String? = nil
         if let target = request.target, !target.isEmpty {
             let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
-            let normRef = trimmed.hasPrefix("@") ? trimmed.lowercased() : "@\(trimmed.lowercased())"
-            matchedEl = snap.elements.first(where: { $0.ref.lowercased() == normRef })
-                ?? snap.elements.first(where: { $0.label.lowercased() == trimmed.lowercased() })
-                ?? snap.elements.first(where: { $0.label.lowercased().contains(trimmed.lowercased()) })
+            if let parsed = try? ElementSnapshotStore.parseElementReference(trimmed, explicitSnapshotId: request.snapshotId) {
+                if parsed.isElementRef {
+                    parsedRefToken = parsed.ref
+                    let lookupSnap = parsed.snapshotId.flatMap { ElementSnapshotStore.shared.snapshot(byId: $0) } ?? snap
+                    matchedEl = lookupSnap.elements.first(where: { $0.ref.lowercased() == parsed.ref })
+                        ?? snap.elements.first(where: { $0.ref.lowercased() == parsed.ref })
+                } else {
+                    let q = parsed.ref.lowercased()
+                    matchedEl = snap.elements.first(where: { $0.label.lowercased() == q })
+                        ?? snap.elements.first(where: { $0.label.lowercased().contains(q) })
+                }
+            } else {
+                let normRef = trimmed.hasPrefix("@") ? trimmed.lowercased() : "@\(trimmed.lowercased())"
+                matchedEl = snap.elements.first(where: { $0.ref.lowercased() == normRef })
+                    ?? snap.elements.first(where: { $0.label.lowercased() == trimmed.lowercased() })
+                    ?? snap.elements.first(where: { $0.label.lowercased().contains(trimmed.lowercased()) })
+            }
         }
 
         let normPt: ScreenPoint? = {
@@ -534,7 +559,7 @@ public final class UILearningTelemetry: @unchecked Sendable {
             pageURL: snap.pageURL,
             screenSignature: fp.signature,
             screenSummary: fp.summary,
-            targetRef: matchedEl?.ref ?? (request.target?.hasPrefix("@") == true ? request.target : nil),
+            targetRef: matchedEl?.ref ?? parsedRefToken ?? (request.target?.hasPrefix("@") == true ? request.target : nil),
             targetRole: matchedEl?.role,
             targetLabel: matchedEl?.label ?? (request.command == "press" ? request.keys : nil),
             targetSource: matchedEl?.source.rawValue,
@@ -553,7 +578,8 @@ public final class UILearningTelemetry: @unchecked Sendable {
         error: OCUError?,
         elapsedMs: Int,
         spaceSwitched: Bool?,
-        focusStolen: Bool?
+        focusStolen: Bool?,
+        sessionKey: String? = nil
     ) {
         guard shouldTrack(command: request.command) else { return }
         guard AuditAndSecurityGuard.shared.loadConfig().auditLoggingEnabled else { return }
@@ -596,6 +622,9 @@ public final class UILearningTelemetry: @unchecked Sendable {
         let actionEffective: Bool? = {
             guard isInteractiveAction else { return nil }
             if error != nil { return false }
+            if postActionDiff == nil && request.skipPostActionDiff == true {
+                return nil
+            }
             if isTypeAction {
                 return deltaChanged || screenChanged || (postActionDiff?.focusedDescription != nil)
             }
@@ -615,60 +644,65 @@ public final class UILearningTelemetry: @unchecked Sendable {
             return max(20, textChars / 4) + imageBonus
         }
 
+        let sk = resolvedSessionKey(explicit: sessionKey, request: request)
         lock.lock()
-        let gapMs = lastCommandDate.map { Int(now.timeIntervalSince($0) * 1000) }
-        lastCommandDate = now
+        var st = stateBySession[sk] ?? SessionTelemetryState()
+        let gapMs = st.lastCommandDate.map { Int(now.timeIntervalSince($0) * 1000) }
+        st.lastCommandDate = now
 
         var hints: [String] = []
         var snapAfterDiff = false
 
         if request.command == "snapshot" || request.command == "query" {
             let currentSig = postFingerprint?.signature
-            if let cur = currentSig, let prev = lastSnapshotSignature, cur == prev {
-                consecutiveUnchangedSnapshots += 1
+            if let cur = currentSig, let prev = st.lastSnapshotSignature, cur == prev {
+                st.consecutiveUnchangedSnapshots += 1
                 if request.command == "snapshot" {
                     hints.append("redundant_snapshot_unchanged_screen")
                 }
             } else {
-                consecutiveUnchangedSnapshots = 0
+                st.consecutiveUnchangedSnapshots = 0
             }
-            if request.command == "snapshot", lastCommandProvidedDiff, !screenChanged {
+            if request.command == "snapshot", st.lastCommandProvidedDiff, !screenChanged {
                 snapAfterDiff = true
                 hints.append("snapshot_after_post_action_diff")
             }
-            lastSnapshotSignature = currentSig
-            lastCommandProvidedDiff = false
+            st.lastSnapshotSignature = currentSig
+            st.lastCommandProvidedDiff = false
         } else {
-            lastCommandProvidedDiff = (postActionDiff?.summary != nil)
+            st.lastCommandProvidedDiff = (postActionDiff?.summary != nil)
         }
 
         if let effSig = sigAfter ?? sigBefore {
-            if effSig == activeScreenSignature {
-                sameScreenStreak += 1
+            if effSig == st.activeScreenSignature {
+                st.sameScreenStreak += 1
             } else {
-                activeScreenSignature = effSig
-                sameScreenStreak = 1
+                st.activeScreenSignature = effSig
+                st.sameScreenStreak = 1
             }
         } else {
-            sameScreenStreak = 0
+            st.sameScreenStreak = 0
         }
 
-        if isInteractiveAction && sameScreenStreak >= 3 {
-            hints.append("same_screen_continuous_ops(streak=\(sameScreenStreak))")
+        if isInteractiveAction && st.sameScreenStreak >= 3 {
+            hints.append("same_screen_continuous_ops(streak=\(st.sameScreenStreak))")
         }
 
         if let tk = targetKey {
-            let withinRetryWindow = lastTargetDate.map { now.timeIntervalSince($0) <= 30.0 } ?? false
-            if tk == lastTargetKey && withinRetryWindow {
-                repeatedTargetStreak += 1
-                hints.append("repeated_target_retry(x\(repeatedTargetStreak))")
+            let withinRetryWindow = st.lastTargetDate.map { now.timeIntervalSince($0) <= 30.0 } ?? false
+            let confirmedNoEffect = (actionEffective == false) && !screenChanged
+            if tk == st.lastTargetKey && withinRetryWindow && confirmedNoEffect && st.repeatedTargetStreak >= 1 {
+                st.repeatedTargetStreak += 1
+                hints.append("repeated_target_retry(x\(st.repeatedTargetStreak))")
+            } else if confirmedNoEffect {
+                st.repeatedTargetStreak = 1
             } else {
-                repeatedTargetStreak = 1
+                st.repeatedTargetStreak = 0
             }
-            lastTargetKey = tk
-            lastTargetDate = now
+            st.lastTargetKey = tk
+            st.lastTargetDate = now
         } else if request.command != "snapshot" && request.command != "query" {
-            repeatedTargetStreak = 0
+            st.repeatedTargetStreak = 0
         }
 
         if actionEffective == false && error == nil {
@@ -687,9 +721,10 @@ public final class UILearningTelemetry: @unchecked Sendable {
             hints.append("command_error:\(err.code.rawValue)")
         }
 
-        let currentStreak = sameScreenStreak
-        let currentUnchangedSnaps = consecutiveUnchangedSnapshots
-        let currentRepeatStreak = repeatedTargetStreak
+        let currentStreak = st.sameScreenStreak
+        let currentUnchangedSnaps = st.consecutiveUnchangedSnapshots
+        let currentRepeatStreak = st.repeatedTargetStreak
+        stateBySession[sk] = st
         lock.unlock()
 
         // Privacy: never log typed text value; keep targetLabel only for non-secret structural labels

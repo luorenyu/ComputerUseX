@@ -143,27 +143,26 @@ struct OCUCLI {
             return IPCRequest(command: "hud_demo")
 
         case "apps", "focus":
-            let appName = flags["focus"] ?? flags["launch"] ?? flags["app"] ?? positional.first
+            let focusTarget = flags["focus"].flatMap { ($0 == "true" || $0 == "false") ? nil : $0 }
+            let launchTarget = flags["launch"].flatMap { ($0 == "true" || $0 == "false") ? nil : $0 }
+            let appName = focusTarget ?? launchTarget ?? flags["app"] ?? positional.first
             let folderPath = flags["path"] ?? flags["folder"]
-            var rx: Double? = nil
-            var ry: Double? = nil
-            var rw: Double? = nil
-            var rh: Double? = nil
-            if let resizeStr = flags["resize"] {
-                let nums = resizeStr.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
-                if nums.count == 4 {
-                    rx = nums[0]; ry = nums[1]; rw = nums[2]; rh = nums[3]
-                }
-            }
+            let frame = AppWorkspaceController.parseAppsFrameFlags(
+                resizeFlag: flags["resize"],
+                xFlag: flags["x"],
+                yFlag: flags["y"],
+                widthFlag: flags["width"],
+                heightFlag: flags["height"]
+            )
             return IPCRequest(
                 command: "apps",
                 app: appName,
-                x: rx,
-                y: ry,
-                width: rw,
-                height: rh,
-                launch: flags["launch"] != nil || !boolFlags.contains("no-launch"),
-                focus: command == "focus" || flags["focus"] != nil || boolFlags.contains("focus"),
+                x: frame.x,
+                y: frame.y,
+                width: frame.width,
+                height: frame.height,
+                launch: launchTarget != nil || !boolFlags.contains("no-launch"),
+                focus: command == "focus" || focusTarget != nil || boolFlags.contains("focus"),
                 outputPath: folderPath
             )
 
@@ -312,6 +311,16 @@ struct OCUCLI {
             return IPCRequest(
                 command: "bills",
                 clickCount: limit
+            )
+
+        case "config":
+            let rawLayout = flags["pip-layout"] ?? flags["layout"]
+            let rawWidth = flags["pip-width"] ?? flags["width"]
+            return IPCRequest(
+                command: "config",
+                role: rawLayout,
+                pipLayoutMode: rawLayout.flatMap { PiPLayoutMode.parse($0) },
+                pipWindowWidth: rawWidth.flatMap { Double($0.trimmingCharacters(in: .whitespaces)) }
             )
 
         case "click":
@@ -506,6 +515,7 @@ struct OCUCLI {
         }()
         if req.agentName == nil { req.agentName = flags["agent"] }
         if req.modelName == nil { req.modelName = flags["model"] }
+        if req.sessionId == nil { req.sessionId = flags["session-id"] }
         return req
     }
 
@@ -540,13 +550,25 @@ struct OCUCLI {
             print("║ Screen Logical Bounds    : \(Int(st.screenBounds.width))×\(Int(st.screenBounds.height)) @\(Int(st.scaleFactor))x")
             print("║ Current Mouse Position   : (\(Int(st.mouseLocation.x)), \(Int(st.mouseLocation.y)))")
             if let op = st.activeOperator {
-                print("║ Current Operator Agent   : 🤖 \(op.agentName) [\(op.modelName)]")
+                let modelLabel = op.modelName.isEmpty ? "" : " [\(op.modelName)]"
+                print("║ Current Operator Agent   : 🤖 \(op.agentName)\(modelLabel)")
+            }
+            if let mode = st.pipLayoutMode {
+                let w = Int(st.pipWindowWidth ?? OCUSecurityConfig.defaultPiPWindowWidth)
+                print("║ Mini PiP Layout & Width  : \(mode.rawValue) (\(mode.displayName)) · \(w)pt")
             }
             if let locked = st.screenLocked {
                 print("║ Screen Lock State        : \(locked ? "🔒 Locked" : "🔓 Unlocked (Active Session)")")
             }
             print("║ Kill Switch (Opt+Esc)    : \(st.killSwitchTripped ? "🛑 Tripped (Run 'cux reset')" : "🟢 Armed & Safe")")
             print("╚══════════════════════════════════════════════════════════════╝")
+        }
+
+        if let cfg = resp.config {
+            print("⚙️  ComputerUseX Config (\(AuditAndSecurityGuard.shared.configFileURL.path)):")
+            print("   • pip_layout_mode  : \(cfg.pipLayoutMode.rawValue) (\(cfg.pipLayoutMode.displayName))")
+            print("   • pip_window_width : \(Int(cfg.pipWindowWidth))pt")
+            return
         }
 
         if let bills = resp.bills, !bills.isEmpty {
@@ -700,8 +722,10 @@ struct OCUCLI {
         CORE COMMANDS:
           status                              Show permissions, HUD daemon status, screen & cursor info
           doctor                              Run full diagnostic check on permissions, OCR, and MCP readiness
-          apps [--focus <app>] [--launch <app>] [--resize x,y,w,h]
-                                              List running GUI apps & windows, or focus/launch/resize an app
+          apps [--focus <app>] [--launch <app>] [--resize x,y,w,h | --x <num> --y <num> --width <num> --height <num>]
+                                              List running GUI apps & windows, or background move/resize/launch an app
+          config [--pip-layout <stacked|tabbed|grid2x2>] [--pip-width <220..480>]
+                                              View or update persistent multi-agent Mini PiP layout mode and window width
           snapshot [--app <name>] [--window-id <id>] [--window-title <str>] [--focus] [--compact] [--som] [--diff | --since <latest|id>]
                                               Scan UI via AX Tree + Vision OCR (assigns monotonic sN IDs & @e1..@eN refs; --since returns incremental diff)
           query [<text>] [--app <name>] [--role <role>] [--window-title <str>] [--compact]
@@ -745,6 +769,9 @@ struct OCUCLI {
           mcp                                 Start standard Model Context Protocol (MCP) stdio server
 
         GLOBAL FLAGS:
+          --agent <name>                      Operator Agent name (normalized; e.g. dsh, Antigravity, Codex)
+          --model <name>                      Operator LLM model name
+          --session-id <id>                   Explicit session ID for concurrent multi-Agent isolation
           --json                              Output structured JSON response
           -h, --help                          Show this help message
           -v, --version                       Show version

@@ -217,13 +217,34 @@ public final class MCPServer: @unchecked Sendable {
         ]
     }
 
-    private func buildIPCRequest(for toolName: String, arguments: [String: Any]) -> IPCRequest {
+    internal func buildIPCRequest(for toolName: String, arguments: [String: Any]) -> IPCRequest {
         var req = buildCoreIPCRequest(for: toolName, arguments: arguments)
-        if req.agentName == nil, let a = arguments["agent"] as? String, !a.isEmpty {
-            req.agentName = a
+        if req.agentName == nil, let a = (arguments["agent"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !a.isEmpty {
+            req.agentName = SessionBillingManager.normalizeAgentDisplayName(a)
+        } else if let existing = req.agentName, !existing.isEmpty {
+            req.agentName = SessionBillingManager.normalizeAgentDisplayName(existing)
         }
-        if req.modelName == nil, let m = arguments["model"] as? String, !m.isEmpty {
+        if req.modelName == nil, let m = (arguments["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty {
             req.modelName = m
+        }
+        if req.sessionId == nil, let s = (arguments["session_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+            req.sessionId = s
+        }
+        if var innerSteps = req.steps, !innerSteps.isEmpty {
+            for idx in innerSteps.indices {
+                if let stepAgent = innerSteps[idx].agentName, !stepAgent.isEmpty {
+                    innerSteps[idx].agentName = SessionBillingManager.normalizeAgentDisplayName(stepAgent)
+                } else {
+                    innerSteps[idx].agentName = req.agentName
+                }
+                if innerSteps[idx].modelName == nil || innerSteps[idx].modelName?.isEmpty == true {
+                    innerSteps[idx].modelName = req.modelName
+                }
+                if innerSteps[idx].sessionId == nil {
+                    innerSteps[idx].sessionId = req.sessionId
+                }
+            }
+            req.steps = innerSteps
         }
         return req
     }
@@ -655,7 +676,10 @@ public final class MCPServer: @unchecked Sendable {
                         "snapshot_id": ["type": "string", "description": "Default snapshot version ID inherited by steps for preflight freshness validation"],
                         "stop_on_noop": ["type": "boolean", "description": "Halt batch immediately if any step completes with suspected_noop (default: false)"],
                         "max_steps": ["type": "integer", "description": "Maximum allowed step count in preflight (default: 20, hard max: 50)"],
-                        "trailing_diff": ["type": "boolean", "description": "Attach a single trailing incremental snapshot diff relative to pre-batch state (default: true)"]
+                        "trailing_diff": ["type": "boolean", "description": "Attach a single trailing incremental snapshot diff relative to pre-batch state (default: true)"],
+                        "agent": ["type": "string", "description": "Optional operator Agent name propagated to all batch steps"],
+                        "model": ["type": "string", "description": "Optional LLM model name propagated to all batch steps"],
+                        "session_id": ["type": "string", "description": "Optional concurrent session ID isolating snapshots, cursor, and billing"]
                     ],
                     "required": ["steps"]
                 ]
