@@ -368,19 +368,21 @@ private struct MenuBarPopupContentView: View {
                                 .foregroundColor(.white)
                         }
                         Spacer()
-                        Text(billViewModel.activeModelName)
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundColor(GeminiPalette.textSkyBright)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2.5)
-                            .background(
-                                Capsule()
-                                    .fill(GeminiPalette.blue.opacity(0.24))
-                                    .overlay(
-                                        Capsule()
-                                            .strokeBorder(GeminiPalette.textSkyBright.opacity(0.38), lineWidth: 0.8)
-                                    )
-                            )
+                        if !billViewModel.activeModelName.isEmpty {
+                            Text(billViewModel.activeModelName)
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundColor(GeminiPalette.textSkyBright)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2.5)
+                                .background(
+                                    Capsule()
+                                        .fill(GeminiPalette.blue.opacity(0.24))
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(GeminiPalette.textSkyBright.opacity(0.38), lineWidth: 0.8)
+                                        )
+                                )
+                        }
                     }
 
                     if let lastBill = billViewModel.currentBill {

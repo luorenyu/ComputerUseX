@@ -129,10 +129,10 @@ public final class SessionBillWindowController: @unchecked Sendable {
             self.viewModel.refreshFromDisk()
 
             if let panel = self.panel {
-                // Position neatly above Mini PiP if Mini PiP is visible, or at bottom-right corner
+                // Position neatly above Mini PiP stack/tab/grid if any preview is visible, or at bottom-right corner
                 let screenFrame = NSScreen.screens.first?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
                 let originX = screenFrame.maxX - self.panelWidth - 18.0
-                let pipOffset = MiniPreviewWindowController.shared.viewModel.isVisible ? (MiniPreviewWindowController.shared.viewModel.panelHeight + 14.0) : 0.0
+                let pipOffset = MiniPreviewWindowController.shared.isAnyPreviewVisible ? (MiniPreviewWindowController.shared.totalOccupiedBottomRightHeight + 14.0) : 0.0
                 let originY = screenFrame.minY + 18.0 + pipOffset
                 panel.setFrameOrigin(NSPoint(x: originX, y: originY))
                 panel.orderFrontRegardless()
@@ -223,7 +223,7 @@ struct SessionBillReceiptView: View {
                     BillMetricBox(
                         icon: "sparkles",
                         label: "使用模型",
-                        value: bill.modelName,
+                        value: bill.modelName.isEmpty ? "-" : bill.modelName,
                         accent: .purple
                     )
                 }

@@ -246,16 +246,7 @@ public final class ScreenCaptureService: @unchecked Sendable {
             guard winRect.width >= 60, winRect.height >= 60 else { return }
 
             let aspect = winRect.width / max(1.0, winRect.height)
-            let targetW: Int
-            let targetH: Int
-            if aspect >= 1.0 {
-                targetW = maxDimension
-                targetH = max(60, Int((Double(maxDimension) / aspect).rounded()))
-            } else {
-                targetH = maxDimension
-                targetW = max(60, Int((Double(maxDimension) * aspect).rounded()))
-            }
-
+            _ = aspect
             let ownerPid = scWin.owningApplication?.processID ?? 0
             let siblingWindows = content.windows.filter {
                 $0.windowID != scWin.windowID &&
@@ -271,20 +262,32 @@ public final class ScreenCaptureService: @unchecked Sendable {
             }
             for candidate in [scWin] + siblingWindows {
                 let cRect = ScreenRect(candidate.frame)
+                guard cRect.width >= 60, cRect.height >= 60 else { continue }
+                let cAspect = cRect.width / max(1.0, cRect.height)
+                let cTargetW: Int
+                let cTargetH: Int
+                if cAspect >= 1.0 {
+                    cTargetW = maxDimension
+                    cTargetH = max(60, Int((Double(maxDimension) / cAspect).rounded()))
+                } else {
+                    cTargetH = maxDimension
+                    cTargetW = max(60, Int((Double(maxDimension) * cAspect).rounded()))
+                }
                 let filter = SCContentFilter(desktopIndependentWindow: candidate)
                 let config = SCStreamConfiguration()
-                config.width = targetW
-                config.height = targetH
+                config.width = cTargetW
+                config.height = cTargetH
                 config.showsCursor = false
                 config.ignoreShadowsSingleWindow = true
 
                 if let img = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config),
                    !self.isImageBlankOrBlack(img) {
+                    let trimmed = Self.trimTransparentPadding(img, originalBounds: cRect)
                     self.cacheLock.withLock {
-                        self.lastValidThumbnails[windowID] = (img, cRect)
+                        self.lastValidThumbnails[windowID] = (trimmed.image, trimmed.contentBounds)
                     }
-                    self.persistThumbnailToDisk(windowID: windowID, image: img, bounds: cRect)
-                    result = (img, cRect)
+                    self.persistThumbnailToDisk(windowID: windowID, image: trimmed.image, bounds: trimmed.contentBounds)
+                    result = (trimmed.image, trimmed.contentBounds)
                     return
                 }
             }
@@ -453,6 +456,147 @@ public final class ScreenCaptureService: @unchecked Sendable {
         _ = semaphore.wait(timeout: .now() + 2.5)
         guard let finalImage = captured else { return nil }
         return (finalImage, resolvedBounds, resolvedScale)
+    }
+
+    /// Trims transparent outer margins AND sparse protruding popovers (e.g. macOS Calculator TipKit bubble
+    /// extending ~19% to the right and above the main window body), returning the cropped image and its
+    /// corresponding screen-coordinate `contentBounds` so cursors, highlights, and ripples remain aligned.
+    public static func trimTransparentPadding(
+        _ image: CGImage,
+        originalBounds: ScreenRect,
+        alphaThreshold: UInt8 = 12,
+        minTrimFraction: Double = 0.02
+    ) -> (image: CGImage, contentBounds: ScreenRect) {
+        let w = image.width
+        let h = image.height
+        guard w >= 16, h >= 16, originalBounds.width >= 16, originalBounds.height >= 16 else {
+            return (image, originalBounds)
+        }
+
+        let bytesPerRow = w * 4
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * h)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return (image, originalBounds)
+        }
+        // Standard CGContext draws origin bottom-left -> top-left of image ends up in row 0 of buffer
+        // matching `CGImage.cropping(to:)` top-left coordinates.
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        var colCounts = [Int](repeating: 0, count: w)
+        var rawMinX = w
+        var rawMaxX = -1
+        var rawMinY = h
+        var rawMaxY = -1
+        var totalOpaque = 0
+
+        for y in 0..<h {
+            let rowOffset = y * bytesPerRow
+            for x in 0..<w {
+                let alpha = pixels[rowOffset + x * 4 + 3]
+                if alpha > alphaThreshold {
+                    colCounts[x] += 1
+                    totalOpaque += 1
+                    if x < rawMinX { rawMinX = x }
+                    if x > rawMaxX { rawMaxX = x }
+                    if y < rawMinY { rawMinY = y }
+                    if y > rawMaxY { rawMaxY = y }
+                }
+            }
+        }
+
+        guard totalOpaque > 0, rawMaxX >= rawMinX, rawMaxY >= rawMinY else {
+            return (image, originalBounds)
+        }
+
+        func makeResult(minX: Int, minY: Int, maxX: Int, maxY: Int) -> (image: CGImage, contentBounds: ScreenRect) {
+            let cropW = maxX - minX + 1
+            let cropH = maxY - minY + 1
+            let trimLeft = Double(minX) / Double(w)
+            let trimRight = Double(w - 1 - maxX) / Double(w)
+            let trimTop = Double(minY) / Double(h)
+            let trimBottom = Double(h - 1 - maxY) / Double(h)
+            let maxTrim = max(max(trimLeft, trimRight), max(trimTop, trimBottom))
+            guard maxTrim >= minTrimFraction, cropW >= 8, cropH >= 8 else {
+                return (image, originalBounds)
+            }
+            let cropRect = CGRect(x: minX, y: minY, width: cropW, height: cropH)
+            guard let cropped = image.cropping(to: cropRect) else {
+                return (image, originalBounds)
+            }
+            let sx = originalBounds.width / Double(w)
+            let sy = originalBounds.height / Double(h)
+            let contentBounds = ScreenRect(
+                x: originalBounds.x + Double(minX) * sx,
+                y: originalBounds.y + Double(minY) * sy,
+                width: Double(cropW) * sx,
+                height: Double(cropH) * sy
+            )
+            return (cropped, contentBounds)
+        }
+
+        // Density-aware trim to strip protruding TipKit bubbles while keeping main window body intact.
+        let peakCol = colCounts.max() ?? 0
+        let colThreshold = max(1, Int((Double(peakCol) * 0.45).rounded()))
+        var denseMinX = 0
+        while denseMinX < w && colCounts[denseMinX] < colThreshold {
+            denseMinX += 1
+        }
+        var denseMaxX = w - 1
+        while denseMaxX > denseMinX && colCounts[denseMaxX] < colThreshold {
+            denseMaxX -= 1
+        }
+
+        if denseMaxX > denseMinX {
+            var rowCounts = [Int](repeating: 0, count: h)
+            for y in 0..<h {
+                let rowOffset = y * bytesPerRow
+                var count = 0
+                for x in denseMinX...denseMaxX {
+                    if pixels[rowOffset + x * 4 + 3] > alphaThreshold {
+                        count += 1
+                    }
+                }
+                rowCounts[y] = count
+            }
+            let peakRow = rowCounts.max() ?? 0
+            let rowThreshold = max(1, Int((Double(peakRow) * 0.45).rounded()))
+            var denseMinY = 0
+            while denseMinY < h && rowCounts[denseMinY] < rowThreshold {
+                denseMinY += 1
+            }
+            var denseMaxY = h - 1
+            while denseMaxY > denseMinY && rowCounts[denseMaxY] < rowThreshold {
+                denseMaxY -= 1
+            }
+
+            let denseW = denseMaxX - denseMinX + 1
+            let denseH = denseMaxY - denseMinY + 1
+            if Double(denseW) >= Double(w) * 0.45 && Double(denseH) >= Double(h) * 0.45 {
+                var retainedOpaque = 0
+                for y in denseMinY...denseMaxY {
+                    let rowOffset = y * bytesPerRow
+                    for x in denseMinX...denseMaxX {
+                        if pixels[rowOffset + x * 4 + 3] > alphaThreshold {
+                            retainedOpaque += 1
+                        }
+                    }
+                }
+                if Double(retainedOpaque) >= Double(totalOpaque) * 0.70 {
+                    return makeResult(minX: denseMinX, minY: denseMinY, maxX: denseMaxX, maxY: denseMaxY)
+                }
+            }
+        }
+
+        return makeResult(minX: rawMinX, minY: rawMinY, maxX: rawMaxX, maxY: rawMaxY)
     }
 
     /// Detects whether a captured CGImage is completely blank/black or a uniform solid-color shell window

@@ -42,6 +42,7 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
     private var currentTargetWindowID: UInt32 = 0
     private var currentTargetBounds: ScreenRect? = nil
     private var lastDesktopVisible: Bool = true
+    private var desktopCursorSessionKey: String? = nil
 
     public init() {}
 
@@ -61,9 +62,9 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
             }
             return
         }
-        let pipVM = MiniPreviewWindowController.shared.viewModel
-        if pipVM.targetWindowID > 0 && pipVM.windowBounds.width > 10 && pipVM.windowBounds.height > 10 {
-            updateActiveScreen(for: pipVM.windowBounds.center)
+        if let pipBounds = MiniPreviewWindowController.shared.primaryVisibleWindowBounds,
+           pipBounds.width > 10 && pipBounds.height > 10 {
+            updateActiveScreen(for: pipBounds.center)
         } else if let ctx = MouseController.shared.lastResolvedTargetContext, ctx.bounds.width > 10 {
             updateActiveScreen(for: ctx.bounds.center)
         } else if let snapBounds = ElementSnapshotStore.shared.currentSnapshot()?.screenBounds, snapBounds.width > 10 {
@@ -75,8 +76,7 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
 
     private var isTargetInBackground: Bool {
         if currentTargetWindowID == 0 && currentTargetPid == 0 {
-            let pipVM = MiniPreviewWindowController.shared.viewModel
-            guard pipVM.isEnabled, pipVM.targetWindowID > 0 else { return false }
+            guard MiniPreviewWindowController.shared.isAnyPreviewVisible else { return false }
             return !lastDesktopVisible
         }
         return !lastDesktopVisible
@@ -150,10 +150,23 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
     }
 
     public func handle(_ event: HUDAnimationEvent) {
+        handle(event, sessionKey: nil)
+    }
+
+    public func handle(_ event: HUDAnimationEvent, sessionKey: String?) {
         let apply = { [weak self] in
             guard let self = self, self.isHUDEnabled else { return }
 
             switch event {
+            case .scoped(let sk, let inner):
+                self.handle(inner, sessionKey: sk)
+                return
+
+            case .pipConfigChanged(let layoutMode, let windowWidth):
+                MiniPreviewWindowController.shared.applyConfig(layoutMode: layoutMode, windowWidth: windowWidth)
+                MainDashboardWindowController.shared.refreshData()
+                return
+
             case .pipTargetWindow(let pid, let windowID, let appName, let windowTitle, let windowBounds):
                 if windowBounds.width > 10 && windowBounds.height > 10 {
                     self.updateActiveScreen(for: windowBounds.center)
@@ -166,7 +179,8 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
                     windowID: windowID,
                     appName: appName,
                     windowTitle: windowTitle,
-                    windowBounds: windowBounds
+                    windowBounds: windowBounds,
+                    sessionKey: sessionKey
                 )
                 let isFront = (windowID == 0) || SyntheticFocusEnforcer.shared.isWindowFrontmostOnScreen(windowID: windowID, pid: pid)
                 self.lastDesktopVisible = isFront
@@ -236,7 +250,7 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
                 if isDashboardDemo {
                     let dashRect = MainDashboardWindowController.shared.currentWindowScreenRect()
                     self.updateActiveScreen(for: dashRect?.center ?? PermissionManager.shared.currentMouseLocation())
-                    MiniPreviewWindowController.shared.viewModel.targetWindowID = 0
+                    MiniPreviewWindowController.shared.clearTargetWindowID()
                     self.currentTargetWindowID = 0
                     self.currentTargetPid = 0
                     self.lastDesktopVisible = true
@@ -245,7 +259,7 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
                 } else {
                     self.refreshFallbackActiveScreen()
                 }
-                MiniPreviewWindowController.shared.updateStatus(cleanedTitle)
+                MiniPreviewWindowController.shared.updateStatus(cleanedTitle, sessionKey: sessionKey)
                 if !isDashboardDemo && !self.lastDesktopVisible && self.currentTargetWindowID > 0 {
                     self.showBorderGlow = false
                     self.targetWindowBounds = nil
@@ -254,10 +268,9 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
                     self.pillSubtitle = nil
                     return
                 }
-                let pipVM = MiniPreviewWindowController.shared.viewModel
-                if !isDashboardDemo && pipVM.targetWindowID > 0 && pipVM.windowBounds.width >= 80 {
-                    self.targetWindowBounds = pipVM.windowBounds
-                    self.targetAppName = pipVM.appName
+                if !isDashboardDemo, let pipBounds = MiniPreviewWindowController.shared.primaryVisibleWindowBounds, pipBounds.width >= 80 {
+                    self.targetWindowBounds = pipBounds
+                    self.targetAppName = MiniPreviewWindowController.shared.primaryVisibleAppName
                 }
                 let fgTitle = cleanedTitle.replacingOccurrences(of: "[后台点击]", with: "[前台操控]")
                     .replacingOccurrences(of: "[后台输入]", with: "[前台输入]")
@@ -279,7 +292,7 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
 
             case .highlightElement(let rect, let label):
                 self.updateActiveScreen(for: rect.center)
-                MiniPreviewWindowController.shared.showHighlight(rect: rect, label: label, locked: false)
+                MiniPreviewWindowController.shared.showHighlight(rect: rect, label: label, locked: false, sessionKey: sessionKey)
                 if self.shouldShowOnDesktop(at: rect.center, windowID: nil, pid: nil) {
                     withAnimation(.easeOut(duration: 0.14)) {
                         self.highlightRect = rect
@@ -297,7 +310,7 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
                     self.updateActiveScreen(for: rect.center)
                     if let wid = windowID, wid > 0 { self.currentTargetWindowID = wid }
                     if let p = pid, p > 0 { self.currentTargetPid = p }
-                    MiniPreviewWindowController.shared.showHighlight(rect: rect, label: label, locked: locked)
+                    MiniPreviewWindowController.shared.showHighlight(rect: rect, label: label, locked: locked, sessionKey: sessionKey)
                     if self.shouldShowOnDesktop(at: rect.center, windowID: windowID, pid: pid) {
                         withAnimation(.easeOut(duration: 0.12)) {
                             self.highlightRect = rect
@@ -312,7 +325,7 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
                     }
                 } else {
                     self.highlightClearItem?.cancel()
-                    MiniPreviewWindowController.shared.clearHighlight()
+                    MiniPreviewWindowController.shared.clearHighlight(sessionKey: sessionKey)
                     withAnimation(.easeOut(duration: 0.20)) {
                         self.highlightRect = nil
                         self.highlightLabel = nil
@@ -322,7 +335,7 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
 
             case .clickRipple(let point, let button, let clickCount):
                 self.updateActiveScreen(for: point)
-                MiniPreviewWindowController.shared.addClickRipple(at: point)
+                MiniPreviewWindowController.shared.addClickRipple(at: point, sessionKey: sessionKey)
                 if !self.shouldShowOnDesktop(at: point, windowID: nil, pid: nil) {
                     return
                 }
@@ -339,7 +352,8 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
                 if let p = pid, p > 0 { self.currentTargetPid = p }
                 let showOnDesktop = self.shouldShowOnDesktop(at: to, windowID: windowID, pid: pid)
                 if showOnDesktop {
-                    MiniPreviewWindowController.shared.hidePreview()
+                    self.desktopCursorSessionKey = sessionKey
+                    MiniPreviewWindowController.shared.hidePreview(sessionKey: sessionKey)
                     if let rect = targetRect {
                         withAnimation(.easeOut(duration: 0.12)) {
                             self.highlightRect = rect
@@ -361,7 +375,9 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
                         }
                     )
                 } else {
-                    VirtualCursorWindowController.shared.hideCursor()
+                    if self.desktopCursorSessionKey == nil || self.desktopCursorSessionKey == sessionKey {
+                        VirtualCursorWindowController.shared.hideCursor()
+                    }
                     self.highlightRect = nil
                     self.highlightLabel = nil
                     self.trailSegments.removeAll()
@@ -374,7 +390,8 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
                         targetRect: targetRect,
                         targetLabel: targetLabel,
                         windowID: windowID,
-                        pid: pid
+                        pid: pid,
+                        sessionKey: sessionKey
                     )
                 }
 
@@ -382,10 +399,11 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
                 self.updateActiveScreen(for: point)
                 if let wid = windowID, wid > 0 { self.currentTargetWindowID = wid }
                 if let p = pid, p > 0 { self.currentTargetPid = p }
-                MiniPreviewWindowController.shared.updateCursorPressed(isPressed, screenPoint: point)
+                MiniPreviewWindowController.shared.updateCursorPressed(isPressed, screenPoint: point, sessionKey: sessionKey)
                 if self.shouldShowOnDesktop(at: point, windowID: windowID, pid: pid) {
+                    self.desktopCursorSessionKey = sessionKey
                     VirtualCursorWindowController.shared.setPressed(isPressed, at: point, windowID: windowID)
-                } else {
+                } else if self.desktopCursorSessionKey == nil || self.desktopCursorSessionKey == sessionKey {
                     VirtualCursorWindowController.shared.hideCursor()
                 }
 
@@ -398,9 +416,11 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
                     windowID: windowID,
                     pid: pid,
                     tiltAngle: tiltAngle,
-                    label: label
+                    label: label,
+                    sessionKey: sessionKey
                 )
                 if self.shouldShowOnDesktop(at: point, windowID: windowID, pid: pid) {
+                    self.desktopCursorSessionKey = sessionKey
                     self.appendTrailPoint(point)
                     VirtualCursorWindowController.shared.moveCursor(
                         to: point,
@@ -409,34 +429,39 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
                         tiltAngle: tiltAngle,
                         label: label
                     )
-                } else {
+                } else if self.desktopCursorSessionKey == nil || self.desktopCursorSessionKey == sessionKey {
                     VirtualCursorWindowController.shared.hideCursor()
                 }
 
             case .virtualCursorPress(let point, let windowID, let isPressed):
                 self.updateActiveScreen(for: point)
                 if let wid = windowID, wid > 0 { self.currentTargetWindowID = wid }
-                MiniPreviewWindowController.shared.updateCursorPressed(isPressed, screenPoint: point)
+                MiniPreviewWindowController.shared.updateCursorPressed(isPressed, screenPoint: point, sessionKey: sessionKey)
                 if self.shouldShowOnDesktop(at: point, windowID: windowID, pid: nil) {
+                    self.desktopCursorSessionKey = sessionKey
                     VirtualCursorWindowController.shared.setPressed(
                         isPressed,
                         at: point,
                         windowID: windowID
                     )
-                } else {
+                } else if self.desktopCursorSessionKey == nil || self.desktopCursorSessionKey == sessionKey {
                     VirtualCursorWindowController.shared.hideCursor()
                 }
 
             case .virtualCursorHide:
-                VirtualCursorWindowController.shared.hideCursor()
+                if sessionKey == nil || self.desktopCursorSessionKey == sessionKey {
+                    VirtualCursorWindowController.shared.hideCursor()
+                    self.desktopCursorSessionKey = nil
+                }
 
             case .operatorStatus(let agentName, let modelName, let currentAction, let actionCount, let totalTokens, let costUSD):
-                self.operatorBadgeText = "\(agentName) · \(modelName)"
+                self.operatorBadgeText = modelName.isEmpty ? agentName : "\(agentName) · \(modelName)"
                 MiniPreviewWindowController.shared.updateOperatorTelemetry(
                     agentName: agentName,
                     modelName: modelName,
                     stepCount: actionCount,
-                    costUSD: costUSD
+                    costUSD: costUSD,
+                    sessionKey: sessionKey
                 )
                 SessionBillWindowController.shared.updateLiveOperator(
                     agentName: agentName,
@@ -449,21 +474,24 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
                 MainDashboardWindowController.shared.refreshData()
 
             case .sessionBillCompleted(let bill):
-                // Silently record the completed bill without popping up the bottom-right floating bill receipt,
-                // and close the Mini PiP preview window now that the task session is truly complete.
+                // Silently record the completed bill and close ONLY this session's Mini PiP preview window.
+                let billSessionKey = sessionKey ?? bill.sessionKey
                 SessionBillWindowController.shared.recordCompletedBillSilently(bill)
-                MiniPreviewWindowController.shared.completeAndHidePreview()
-                VirtualCursorWindowController.shared.hideCursor()
-                withAnimation(.easeOut(duration: 0.25)) {
-                    self.showBorderGlow = false
-                    self.targetWindowBounds = nil
-                    self.targetAppName = nil
-                    self.pillTitle = nil
-                    self.pillSubtitle = nil
-                    self.highlightRect = nil
-                    self.highlightLabel = nil
-                    self.highlightLocked = false
-                    self.trailSegments = []
+                MiniPreviewWindowController.shared.completeAndHidePreview(sessionKey: billSessionKey)
+                if self.desktopCursorSessionKey == billSessionKey || !MiniPreviewWindowController.shared.isAnyPreviewVisible {
+                    VirtualCursorWindowController.shared.hideCursor()
+                    self.desktopCursorSessionKey = nil
+                    withAnimation(.easeOut(duration: 0.25)) {
+                        self.showBorderGlow = false
+                        self.targetWindowBounds = nil
+                        self.targetAppName = nil
+                        self.pillTitle = nil
+                        self.pillSubtitle = nil
+                        self.highlightRect = nil
+                        self.highlightLabel = nil
+                        self.highlightLocked = false
+                        self.trailSegments = []
+                    }
                 }
                 MainDashboardWindowController.shared.refreshData()
 
@@ -603,7 +631,7 @@ struct OverlayHUDRootView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .topLeading) {
-                // 1. Screen Edge Gemini Live Aurora Halo Border (Locked strictly to the currently active screen)
+                // 1. Screen Edge Gemini Live Aurora Halo Border (Softened, low-distraction)
                 if viewModel.showBorderGlow && isCurrentActiveScreen {
                     ZStack {
                         // Outer Soft Diffused Aurora Bloom
@@ -611,37 +639,36 @@ struct OverlayHUDRootView: View {
                             .strokeBorder(
                                 LinearGradient(
                                     colors: [
-                                        GeminiPalette.skyBlue.opacity(0.65),
-                                        GeminiPalette.blue.opacity(0.70),
-                                        GeminiPalette.violet.opacity(0.75),
-                                        GeminiPalette.coral.opacity(0.65),
-                                        GeminiPalette.skyBlue.opacity(0.65)
+                                        GeminiPalette.skyBlue.opacity(0.18),
+                                        GeminiPalette.blue.opacity(0.20),
+                                        GeminiPalette.violet.opacity(0.22),
+                                        GeminiPalette.coral.opacity(0.16),
+                                        GeminiPalette.skyBlue.opacity(0.18)
                                     ],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 ),
-                                lineWidth: 12.0
+                                lineWidth: 5.0
                             )
-                            .blur(radius: 14)
+                            .blur(radius: 8)
 
-                        // Crisp Inner Gemini Aurora Edge
+                        // Subtle Inner Gemini Aurora Edge
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
                             .strokeBorder(
                                 LinearGradient(
                                     colors: [
-                                        GeminiPalette.skyBlue.opacity(0.90),
-                                        GeminiPalette.blue.opacity(0.88),
-                                        GeminiPalette.violet.opacity(0.90),
-                                        GeminiPalette.coral.opacity(0.85),
-                                        GeminiPalette.skyBlue.opacity(0.90)
+                                        GeminiPalette.skyBlue.opacity(0.38),
+                                        GeminiPalette.blue.opacity(0.40),
+                                        GeminiPalette.violet.opacity(0.42),
+                                        GeminiPalette.coral.opacity(0.35),
+                                        GeminiPalette.skyBlue.opacity(0.38)
                                     ],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 ),
-                                lineWidth: 3.5
+                                lineWidth: 1.5
                             )
-                            .shadow(color: GeminiPalette.blue.opacity(0.65), radius: 10)
-                            .shadow(color: GeminiPalette.violet.opacity(0.55), radius: 18)
+                            .shadow(color: GeminiPalette.blue.opacity(0.22), radius: 4)
                     }
                     .ignoresSafeArea()
                     .transition(.opacity)
@@ -659,10 +686,10 @@ struct OverlayHUDRootView: View {
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .strokeBorder(
                             GeminiPalette.auroraGradient,
-                            lineWidth: 2.2
+                            lineWidth: 1.25
                         )
-                        .shadow(color: GeminiPalette.blue.opacity(0.55), radius: 8)
-                        .shadow(color: GeminiPalette.violet.opacity(0.35), radius: 12)
+                        .opacity(0.45)
+                        .shadow(color: GeminiPalette.blue.opacity(0.20), radius: 4)
                         .frame(width: winBounds.width, height: winBounds.height)
                         .position(
                             x: localX + winBounds.width / 2.0,
@@ -709,15 +736,15 @@ struct OverlayHUDRootView: View {
                     VStack {
                         Spacer()
                         ZStack {
-                            // Ambient Aurora Halo behind the Pill
+                            // Subtle Ambient Aurora Halo behind the Pill
                             Capsule()
                                 .fill(GeminiPalette.auroraHorizontalGradient)
                                 .frame(width: 380, height: 54)
-                                .blur(radius: 18)
-                                .opacity(0.42)
+                                .blur(radius: 12)
+                                .opacity(0.12)
 
                             HStack(spacing: 14) {
-                                GeminiSparkleIcon(size: 20, showHalo: true)
+                                GeminiSparkleIcon(size: 20, showHalo: false)
 
                                 VStack(alignment: .leading, spacing: 2.5) {
                                     Text(viewModel.operatorBadgeText)
@@ -754,10 +781,9 @@ struct OverlayHUDRootView: View {
                                     .overlay(Capsule().fill(GeminiPalette.canvasDeep.opacity(0.38)))
                                     .overlay(
                                         Capsule()
-                                            .strokeBorder(GeminiPalette.auroraGradient, lineWidth: 1.4)
+                                            .strokeBorder(GeminiPalette.subtleBorderGradient, lineWidth: 0.9)
                                     )
-                                    .shadow(color: GeminiPalette.blue.opacity(0.35), radius: 12, y: 2)
-                                    .shadow(color: Color.black.opacity(0.45), radius: 14, y: 6)
+                                    .shadow(color: Color.black.opacity(0.28), radius: 8, y: 4)
                             )
                         }
                         .padding(.bottom, 54)
@@ -806,13 +832,13 @@ struct PointerTrailCanvasView: View {
 
                 context.stroke(
                     path,
-                    with: .color(color.opacity(alpha * 0.35)),
-                    style: StrokeStyle(lineWidth: width + 3.2, lineCap: .round, lineJoin: .round)
+                    with: .color(color.opacity(alpha * 0.16)),
+                    style: StrokeStyle(lineWidth: width + 1.8, lineCap: .round, lineJoin: .round)
                 )
                 context.stroke(
                     path,
-                    with: .color(color.opacity(alpha * 0.90)),
-                    style: StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round)
+                    with: .color(color.opacity(alpha * 0.55)),
+                    style: StrokeStyle(lineWidth: max(0.8, width * 0.72), lineCap: .round, lineJoin: .round)
                 )
             }
         }
@@ -835,13 +861,13 @@ struct TargetHighlightOverlayView: View {
 
         ZStack(alignment: .topLeading) {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(GeminiPalette.blue.opacity(locked ? 0.14 : 0.07))
+                .fill(GeminiPalette.blue.opacity(locked ? 0.08 : 0.04))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(GeminiPalette.auroraGradient, lineWidth: locked ? 2.4 : 1.6)
+                        .strokeBorder(GeminiPalette.auroraGradient, lineWidth: locked ? 1.5 : 1.0)
+                        .opacity(0.65)
                 )
-                .shadow(color: GeminiPalette.blue.opacity(locked ? 0.65 : 0.38), radius: locked ? 10 : 6)
-                .shadow(color: GeminiPalette.violet.opacity(locked ? 0.45 : 0.25), radius: 14)
+                .shadow(color: GeminiPalette.blue.opacity(locked ? 0.25 : 0.15), radius: 4)
 
             if let lbl = label, !lbl.isEmpty {
                 let displayLbl = GeminiPalette.cleanStatusText(lbl)
@@ -886,32 +912,32 @@ struct ClickRippleView: View {
 
     var body: some View {
         ZStack {
-            // Outer luminous aurora wave
+            // Outer luminous aurora wave (softened)
             Circle()
-                .stroke(strokeGradient, lineWidth: outerAnimate ? 1.8 : 3.2)
-                .frame(width: outerAnimate ? 74 : 12, height: outerAnimate ? 74 : 12)
-                .shadow(color: GeminiPalette.blue.opacity(0.75), radius: 8)
-                .opacity(outerAnimate ? 0.0 : 0.92)
+                .stroke(strokeGradient, lineWidth: outerAnimate ? 1.2 : 2.0)
+                .frame(width: outerAnimate ? 48 : 10, height: outerAnimate ? 48 : 10)
+                .shadow(color: GeminiPalette.blue.opacity(0.25), radius: 3)
+                .opacity(outerAnimate ? 0.0 : 0.55)
 
             // Fast crisp inner impact ring
             Circle()
-                .stroke(Color.white.opacity(0.90), lineWidth: 2.2)
-                .frame(width: innerAnimate ? 46 : 8, height: innerAnimate ? 46 : 8)
-                .opacity(innerAnimate ? 0.0 : 0.98)
+                .stroke(Color.white.opacity(0.75), lineWidth: 1.5)
+                .frame(width: innerAnimate ? 32 : 6, height: innerAnimate ? 32 : 6)
+                .opacity(innerAnimate ? 0.0 : 0.55)
 
             if ripple.clickCount >= 2 {
                 Circle()
-                    .stroke(strokeGradient, lineWidth: 2.2)
-                    .frame(width: outerAnimate ? 96 : 18, height: outerAnimate ? 96 : 18)
-                    .opacity(outerAnimate ? 0.0 : 0.85)
+                    .stroke(strokeGradient, lineWidth: 1.4)
+                    .frame(width: outerAnimate ? 60 : 14, height: outerAnimate ? 60 : 14)
+                    .opacity(outerAnimate ? 0.0 : 0.48)
             }
 
-            // Bright core flash dot
+            // Subtle core flash dot
             Circle()
                 .fill(Color.white)
-                .frame(width: innerAnimate ? 12 : 7, height: innerAnimate ? 12 : 7)
-                .shadow(color: GeminiPalette.skyBlue, radius: 6)
-                .opacity(innerAnimate ? 0.0 : 0.95)
+                .frame(width: innerAnimate ? 8 : 5, height: innerAnimate ? 8 : 5)
+                .shadow(color: GeminiPalette.skyBlue.opacity(0.25), radius: 3)
+                .opacity(innerAnimate ? 0.0 : 0.55)
         }
         .onAppear {
             withAnimation(.easeOut(duration: 0.38)) {

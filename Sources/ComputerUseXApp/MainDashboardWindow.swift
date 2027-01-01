@@ -18,6 +18,8 @@ public final class MainDashboardViewModel: ObservableObject, @unchecked Sendable
     @Published public var showMoreBrowsers: Bool = false
     @Published public var backgroundVirtualMode: Bool = true
     @Published public var lockScreenSandboxEnabled: Bool = true
+    @Published public var pipLayoutMode: PiPLayoutMode = .stacked
+    @Published public var pipWindowWidth: Double = OCUSecurityConfig.defaultPiPWindowWidth
 
     @Published public var allowedApps: [String] = []
     @Published public var blockedApps: [String] = []
@@ -83,6 +85,8 @@ public final class MainDashboardViewModel: ObservableObject, @unchecked Sendable
                 self.accessibilityGranted = axOk
                 self.screenRecordingGranted = srOk
                 self.backgroundVirtualMode = virtualDefault
+                self.pipLayoutMode = cfg.pipLayoutMode
+                self.pipWindowWidth = cfg.pipWindowWidth
                 if let firstBill = self.bills.first, self.expandedBillIds.isEmpty {
                     self.expandedBillIds.insert(firstBill.billId)
                 }
@@ -98,11 +102,24 @@ public final class MainDashboardViewModel: ObservableObject, @unchecked Sendable
     public func toggleBackgroundVirtualMode(_ enabled: Bool) {
         backgroundVirtualMode = enabled
         MouseController.shared.useVirtualCursorByDefault = enabled
-        MiniPreviewWindowController.shared.viewModel.isEnabled = enabled
+        MiniPreviewWindowController.shared.setEnabled(enabled)
         if !enabled {
             VirtualCursorWindowController.shared.hideCursor()
             MiniPreviewWindowController.shared.hidePreview()
         }
+    }
+
+    public func setPiPLayoutMode(_ mode: PiPLayoutMode) {
+        pipLayoutMode = mode
+        let cfg = AuditAndSecurityGuard.shared.updatePiPSettings(layoutMode: mode, emitHUD: false)
+        MiniPreviewWindowController.shared.applyConfig(layoutMode: cfg.pipLayoutMode, windowWidth: cfg.pipWindowWidth)
+    }
+
+    public func setPiPWindowWidth(_ width: Double) {
+        let clamped = OCUSecurityConfig.clampPiPWindowWidth(width)
+        pipWindowWidth = clamped
+        let cfg = AuditAndSecurityGuard.shared.updatePiPSettings(windowWidth: clamped, emitHUD: false)
+        MiniPreviewWindowController.shared.applyConfig(layoutMode: cfg.pipLayoutMode, windowWidth: cfg.pipWindowWidth)
     }
 
     public func removeAllowedApp(_ name: String) {
@@ -280,7 +297,7 @@ public final class MainDashboardWindowController: @unchecked Sendable {
 
         var startPoint = PermissionManager.shared.currentMouseLocation()
         DispatchQueue.main.sync {
-            MiniPreviewWindowController.shared.viewModel.targetWindowID = 0
+            MiniPreviewWindowController.shared.clearTargetWindowID()
             MiniPreviewWindowController.shared.hidePreview()
             if let dashRect = self.currentWindowScreenRect() {
                 startPoint = ScreenPoint(
@@ -961,6 +978,132 @@ struct MainDashboardRootView: View {
                 }
             }
 
+            // 1B. Multi-Agent Mini PiP Layout & Size Settings
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    ZStack {
+                        LinearGradient(colors: [GeminiPalette.skyBlue, GeminiPalette.violet], startPoint: .topLeading, endPoint: .bottomTrailing)
+                        Image(systemName: "rectangle.split.2x2.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.white)
+                    }
+                    .frame(width: 32, height: 32)
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("后台预览小窗设置 (Mini PiP)")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(.white)
+                        Text("实时生效 · 持久化至 ~/.computerusex/config.json")
+                            .font(.system(size: 11))
+                            .foregroundColor(GeminiPalette.textMuted)
+                    }
+                    Spacer()
+                    Text("\(viewModel.pipLayoutMode.displayName) · \(Int(viewModel.pipWindowWidth))pt")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundColor(GeminiPalette.textSkyBright)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(GeminiPalette.blue.opacity(0.20)))
+                }
+
+                // Multi-agent layout mode selector
+                HStack(spacing: 12) {
+                    Text("多 Agent 小窗布局")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.88))
+                        .frame(width: 124, alignment: .leading)
+
+                    HStack(spacing: 6) {
+                        ForEach(PiPLayoutMode.allCases) { mode in
+                            let selected = (viewModel.pipLayoutMode == mode)
+                            Button(action: {
+                                viewModel.setPiPLayoutMode(mode)
+                            }) {
+                                HStack(spacing: 5) {
+                                    Image(systemName: mode == .stacked ? "rectangle.stack.fill" : (mode == .tabbed ? "macwindow.badge.plus" : "square.grid.2x2.fill"))
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text(mode.displayName)
+                                        .font(.system(size: 12, weight: selected ? .bold : .medium))
+                                }
+                                .foregroundColor(selected ? .white : .white.opacity(0.68))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(
+                                    Capsule()
+                                        .fill(selected ? GeminiPalette.blue.opacity(0.38) : Color.white.opacity(0.06))
+                                        .overlay(
+                                            Capsule().strokeBorder(selected ? GeminiPalette.skyBlue.opacity(0.65) : Color.white.opacity(0.10), lineWidth: 0.9)
+                                        )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    Spacer()
+                }
+
+                // Single preview window size slider + quick presets
+                HStack(spacing: 12) {
+                    Text("单个小窗显示大小")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.88))
+                        .frame(width: 124, alignment: .leading)
+
+                    Slider(
+                        value: Binding(
+                            get: { viewModel.pipWindowWidth },
+                            set: { viewModel.setPiPWindowWidth($0) }
+                        ),
+                        in: OCUSecurityConfig.minPiPWindowWidth...OCUSecurityConfig.maxPiPWindowWidth,
+                        step: 10
+                    )
+                    .tint(GeminiPalette.blue)
+
+                    HStack(spacing: 5) {
+                        ForEach([("小", 240.0), ("中", 300.0), ("大", 400.0)], id: \.0) { label, val in
+                            let isPreset = abs(viewModel.pipWindowWidth - val) < 5.0
+                            Button(action: { viewModel.setPiPWindowWidth(val) }) {
+                                Text(label)
+                                    .font(.system(size: 11, weight: isPreset ? .bold : .medium))
+                                    .foregroundColor(isPreset ? .white : .white.opacity(0.72))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        Capsule()
+                                            .fill(isPreset ? GeminiPalette.violet.opacity(0.45) : Color.white.opacity(0.07))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    Text("\(Int(viewModel.pipWindowWidth)) pt")
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .foregroundColor(GeminiPalette.mint)
+                        .frame(width: 56, alignment: .trailing)
+                }
+
+                Text(
+                    viewModel.pipLayoutMode == .stacked
+                        ? "纵向堆叠：每个并发后台 Agent 拥有独立预览卡片，从右下角向上间距 12pt 堆叠（上限 3 张，超出折叠计数）。"
+                        : (viewModel.pipLayoutMode == .tabbed
+                            ? "标签切换：始终只占右下角一个浮窗，顶部显示各活跃 Agent 标签页与费用，点击可切换/锁定。"
+                            : "四宫格：在右下角以 2×2 网格平铺最多 4 个并发 Agent 画面，单窗时自动回归单卡尺寸。")
+                )
+                .font(.system(size: 11))
+                .foregroundColor(GeminiPalette.textMuted)
+            }
+            .padding(16)
+            .background(
+                ZStack {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.ultraThinMaterial)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous).fill(cardDark)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(GeminiPalette.subtleBorderGradient, lineWidth: 1)
+                }
+            )
+
             // 2. Always Allowed Applications (3-Column Compact Frosted Glass Grid)
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .center) {
@@ -1170,16 +1313,18 @@ struct MainDashboardRootView: View {
                                                             .font(.system(size: 13.5, weight: .bold))
                                                             .foregroundColor(.white)
                                                     }
-                                                    Text(bill.modelName)
-                                                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                                                        .foregroundColor(GeminiPalette.skyBlue)
-                                                        .padding(.horizontal, 8)
-                                                        .padding(.vertical, 2)
-                                                        .background(
-                                                            Capsule()
-                                                                .fill(GeminiPalette.blue.opacity(0.18))
-                                                                .overlay(Capsule().strokeBorder(GeminiPalette.skyBlue.opacity(0.32), lineWidth: 0.8))
-                                                        )
+                                                    if !bill.modelName.isEmpty {
+                                                        Text(bill.modelName)
+                                                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                                            .foregroundColor(GeminiPalette.skyBlue)
+                                                            .padding(.horizontal, 8)
+                                                            .padding(.vertical, 2)
+                                                            .background(
+                                                                Capsule()
+                                                                    .fill(GeminiPalette.blue.opacity(0.18))
+                                                                    .overlay(Capsule().strokeBorder(GeminiPalette.skyBlue.opacity(0.32), lineWidth: 0.8))
+                                                            )
+                                                    }
                                                     if !bill.targetApps.isEmpty {
                                                         Text("→ " + bill.targetApps.joined(separator: ", "))
                                                             .font(.system(size: 12, weight: .medium))
