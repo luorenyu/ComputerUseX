@@ -6,7 +6,35 @@
 
 `ComputerUseX` (`cux`) is a native Swift 6 (zero external dependencies) desktop perception and GUI automation toolkit built for **OpenAI Codex, Claude Code / Desktop, OpenClaw, OpenCode, Pi, MiniMaxCode, Harness, Cursor, Windsurf, and Antigravity**.
 
-It bridges AI Agents to desktop applications by combining macOS Accessibility trees (`AXUIElement`), on-device Apple `Vision` OCR, Set-of-Marks (`SoM`) visual grounding, and background event synthesis (`AXPress` / `CGEvent.postToPid`), allowing Agents to inspect and operate desktop apps without hijacking your physical mouse or foreground window focus.
+It bridges AI Agents to desktop applications by combining macOS Accessibility trees (`AXUIElement`), on-device Apple `Vision` OCR, Set-of-Marks (`SoM`) visual grounding, DOM-first CDP/AppleScript browser control, and background event synthesis (`AXPress` / `CGEvent.postToPid`), allowing multiple Agents to inspect and operate desktop apps concurrently without hijacking your physical mouse or foreground window focus.
+
+---
+
+## ✨ What's New in v1.2.0 & Feature Demos
+
+> Recorded live with zero foreground focus theft on macOS using neutral staging workspaces (100% privacy-sanitized).
+
+### 1. Zero-Focus Actions, Versioned Refs & Structured Refusal Guardrails
+Foreground work stays untouched and the physical mouse never moves while `cux` operates an occluded background window using versioned `sN:@eX` snapshots inside a centered Live PiP preview, and safely refuses focus-stealing shortcuts (`cmd+l`) with `focus_required` instead of grabbing focus.
+
+![Zero-Focus Guardrails Demo](./assets/demos/zero-focus-guardrails.gif)
+
+### 2. Multi-Agent Concurrency & Live Mini PiP Layouts
+Run multiple session-isolated Agents (`--session-id`) in parallel against distinct background apps, hot-switch between **`stacked`**, **`tabbed`**, and **`grid2x2`** layouts, resize single-window width (`220–480 pt`) in real time, and close one Agent without closing the others.
+
+![Multi-Agent Live PiP Demo](./assets/demos/multi-agent-pip.gif)
+
+### 3. Soft Gemini Aurora Screen Glow & Control Center Settings
+Balanced, low-distraction screen-edge aurora glow during foreground and background automation (clearly visible yet soft and non-glaring), paired with smooth Bézier pointer trajectories, subtle click ripples, a frosted-glass bottom pill, and live Mini PiP controls in `cux dashboard`.
+
+![Soft HUD Glow & Control Center Demo](./assets/demos/soft-hud-glow.gif)
+
+### v1.2.0 Highlights — 4 Production Hardening Upgrades & Multi-Agent UX
+1. **Background-First Refuse-Rather-Than-Steal Guardrails (`BackgroundGuard`)**: Actions stay background-only by default and return structured snake_case refusal codes (`background_unavailable`, `target_occluded`, `window_scope_unproven`, `focus_required`, `confirmation_required`) with inline focus receipts (`frontmost_app_before`, `frontmost_app_after`, `focus_stolen`, `space_switched`) instead of clicking through foreground windows or sending focus-stealing combos unless `focus: true` / `--focus` is explicitly requested.
+2. **Versioned Snapshots + Incremental Diff + 5-State Verification (`ElementSnapshotStore`, `PostActionVerifier`)**: Monotonic `snapshot_id` (`s1`, `s2`, ...) persisted across the last 20 snapshots. Versioned `s<id>:@e<N>` refs reject stale/superseded/window-mismatched targets with `stale_snapshot`; `--since latest|<id>` emits compact `+`/`-`/`~` deltas; mutating actions attach `verification_status` (`verified`, `delivered`, `refused`, `unverifiable`, `suspected_noop`).
+3. **Chromium 144+ `DevToolsActivePort` + TTL Debug Grants + `nav_epoch` (`CDPClient`, `BrowserDebugGrantManager`, `BrowserNavigationEpochTracker`)**: Auto-discovers `DevToolsActivePort` across Chrome/Edge/Arc/Brave/Chromium profiles with legacy port `9222` CDP and AppleScript (incl. Safari) fallback. Requires explicit time-bounded grants (`cux browser grant --ttl 30m`, `auth-status`, `revoke`) and guards browser actions against mid-flight navigation races (`nav_epoch_mismatch`).
+4. **Hardened `cux_batch` (`BatchExecutionEngine`)**: Runs whole-batch preflight validation (schema, allowlist, `max_steps` cap, ref freshness, `confirm` gate, focus guard) with zero side effects on failure, skips redundant intermediate full-tree AX diffs when `trailing_diff: true` and `stop_on_noop: false`, trips a circuit breaker on failure/refusal/modal/window switch/optional `--stop-on-noop`, and returns a single trailing incremental diff.
+5. **Multi-Agent Concurrency & Configurable Mini PiP (`PiPLayoutGeometry`, `ExecutionSessionContext`)**: Per-session `--session-id` (`session_id` / `CUX_SESSION_ID`) isolation for snapshots, virtual cursor, focus receipts, telemetry, billing (with agent normalization), and Live PiP previews. Switch live between `stacked`, `tabbed`, and `grid2x2` layouts and `220–480 pt` widths via `cux config` or the Control Center, with automatic transparent-margin/TipKit cropping and centered fitting.
 
 ---
 
@@ -49,7 +77,7 @@ Enable **Accessibility** and **Screen Recording** permissions in the Control Cen
 ## 🛠️ Core Features & Usage
 
 ### 1. Hybrid UI Perception (`snapshot`, `query`, `wait`)
-`cux` extracts interactive elements from any running application and assigns deterministic references (`@e1`, `@e2`, ...). If an app uses custom rendering (Electron, WeChat, canvas views) where `AXUIElement` nodes are missing, `cux` automatically falls back to Apple `Vision` OCR (`zh-Hans` + `en-US`) and merges results via IoU deduplication.
+`cux` extracts interactive elements from any running application and assigns deterministic references (`@e1`, `@e2`, ...) paired with monotonic snapshot IDs (`s1`, `s2`, ...). If an app uses custom rendering (Electron, WeChat, canvas views) where `AXUIElement` nodes are missing, `cux` automatically falls back to Apple `Vision` OCR (`zh-Hans` + `en-US`) and merges results via IoU deduplication. Browser windows default to fast DOM-first snapshots (`--no-dom` forces AX + OCR).
 
 ```bash
 # Capture compact snapshot (assigns monotonic s1, s2, ... snapshot IDs)
@@ -59,21 +87,8 @@ cux snapshot --app "Notes" --compact
 cux snapshot --app "Notes" --since latest
 cux snapshot --app "Notes" --since s1
 
-# Act using versioned element refs (s<id>:@e<N>) to prevent stale_snapshot races
-cux click s1:@e3 --snapshot-id s1
-cux press cmd+l --focus              # Focus-stealing shortcuts refused unless --focus is passed
-
-# Chromium 144+ DevToolsActivePort TTL debug authorization & nav_epoch guard
-cux browser grant --ttl 30m
-cux browser auth-status
-cux browser eval "document.title" --nav-epoch 1 --require-cdp
-cux browser revoke
-
-# Preflight-validated batch with circuit breaker and single trailing incremental diff
-cux batch "click s1:@e3" "type s1:@e5 'Hello' --clear" --stop-on-noop
-
 # Generate a Set-of-Marks (SoM) annotated screenshot with @eX bounding boxes
-cux snapshot --app "Safari" --som /tmp/safari_som.png
+cux snapshot --app "Safari" --som --output /tmp/safari_som.png
 
 # Fast element lookup by role or text without dumping the full tree
 cux query --app "Notes" --role button --text "New"
@@ -82,83 +97,112 @@ cux query --app "Notes" --role button --text "New"
 cux wait "Send" --app "WeChat" --timeout 10
 ```
 
-### 2. Background GUI Actions (`click`, `type`, `press`, `scroll`, `drag`, `batch`)
-Actions are routed through native Accessibility actions (`AXPress`, `AXValue`) or window-targeted `CGEvent` synthesis first, keeping your hardware cursor and active foreground window undisturbed. When operating a background window, `ComputerUseX.app` displays a Live Picture-in-Picture (PiP) preview in the bottom-right corner.
+### 2. Background GUI Actions, Guardrails & Hardened Batches (`click`, `type`, `press`, `scroll`, `drag`, `batch`)
+Actions default to native Accessibility calls (`AXPress`, `AXValue`) or window-targeted `CGEvent` synthesis, keeping your physical mouse and active foreground window untouched. Every response includes inline focus receipt fields (`frontmost_app_before`, `frontmost_app_after`, `focus_stolen`, `space_switched`) and a 5-state `verification_status` (`verified`, `delivered`, `refused`, `unverifiable`, `suspected_noop`).
 
 ```bash
-# Click by element reference, fuzzy text label, or screen coordinates
-cux click @e3
+# Act using versioned element refs (s<id>:@e<N>) to prevent stale_snapshot races
+cux click s1:@e3 --snapshot-id s1
 cux click "Search" --app "WeChat"
 cux click --x 420 --y 310 --right
+cux click @e9 --confirm                  # Required for destructive labels (Delete/Transfer/删除)
 
-# Type multi-language text into an input field, optionally clearing first and submitting
-cux type @e5 "Hello from ComputerUseX" --clear --submit
+# Type multi-language text; --require-focus verifies native AX focus & value readback
+cux type s1:@e5 "Hello from ComputerUseX" --clear --submit
+cux type s1:@e5 "query" --clear --require-focus
 
-# Send keyboard shortcuts or key presses
-cux press cmd+k --app "Slack"
-cux press enter
+# Focus-stealing shortcuts (cmd+l, cmd+shift+g, cmd+tab) refuse cleanly unless --focus is passed
+cux press cmd+l                          # -> refusal_code: focus_required
+cux press cmd+l --focus                  # Explicitly allowed foreground combo
 
-# Scroll or drag between elements
-cux scroll --dy -300 --ref @e8
-cux drag --from @e2 --to @e9
+# Scroll (supports --to top|bottom) or drag between elements
+cux scroll --dy -300 --target s1:@e8
+cux scroll --to bottom
+cux drag --from s1:@e2 --to s1:@e9
 
-# Execute a multi-step sequence in a single call
-cux batch 'click @e3 ; wait 0.5 ; type @e5 "Automated message" --submit'
+# Preflight-validated batch with mid-batch circuit breaker & single trailing incremental diff
+cux batch "click s1:@e3" "type s1:@e5 'Hello' --clear" --stop-on-noop
+cux batch "click s1:@e3" "wait 0.5" --max-steps 10 --no-trailing-diff
 ```
 
-### 3. Browser Inspection & JS Bridge (`browser`)
-Inspect open browser tabs, extract a simplified interactive DOM, or evaluate JavaScript in **Chrome, Safari, Arc, Brave, and Edge** without bringing the browser window to the front.
+### 3. Multi-Agent Concurrency & Live Mini PiP Config (`--session-id`, `config`, `apps`)
+Isolate concurrent Agents targeting different background apps with `--session-id <id>` (MCP: `session_id`, env: `CUX_SESSION_ID`). Each session owns its own snapshot history, virtual cursor, focus receipts, telemetry, billing record, and Live PiP preview card—finishing one session closes only its own card.
 
 ```bash
-# List all open tabs and active URLs
-cux browser --app "Google Chrome" --tabs
+# Run two isolated agents against distinct background apps concurrently
+cux snapshot --app Calculator --compact --agent "Codex" --model "gpt-5.4" --session-id agent-1
+cux snapshot --app TextEdit   --compact --agent "Claude Code" --session-id agent-2
 
-# Extract interactive DOM elements (links, buttons, inputs)
-cux browser --app "Google Chrome" --dom
+# Switch live Mini PiP layout (stacked | tabbed | grid2x2) and single-window width (220..480 pt)
+cux config --json
+cux config --pip-layout tabbed --pip-width 300
+cux config --pip-layout grid2x2 --pip-width 380
 
-# Run custom JavaScript in the active tab
-cux browser --app "Google Chrome" --js "document.title"
+# Move or resize background windows without stealing focus
+cux apps --app Calculator --x 100 --y 120
+cux apps --app "Google Chrome" --width 1200 --height 800
+
+# Finish only one session (leaves other agents and HUD glow running)
+cux bill --finish --agent "Codex" --model "gpt-5.4" --session-id agent-1
 ```
 
-### 4. Access Control, Window Sandbox & Usage Tracking (`dashboard`, `sandbox`, `bill`)
-- **App Authorization (`cux dashboard`)**: Configure whether Agents can operate any application or must request approval per app via an allowlist.
-- **Window Sandbox (`cux sandbox`)**: Move background target windows to a peripheral screen region (`--park`) during automation and restore their original frame (`--restore`) afterward.
-- **Session Telemetry (`cux bill`)**: Record task duration, tool execution time, and estimated token usage across multi-step Agent workflows.
+### 4. Browser Inspection, Chromium 144+ CDP & TTL Grants (`browser`)
+Inspect open tabs, extract DOM-first interactive snapshots, or evaluate JavaScript in **Chrome, Edge, Arc, Brave, and Safari** without bringing the browser window to the front. Automatically discovers Chromium 144+ `DevToolsActivePort` files, falls back to legacy port `9222` CDP or AppleScript (incl. Safari), enforces time-bounded TTL grants for CDP attaches, and rejects navigation races via `nav_epoch`.
 
 ```bash
-# Open the desktop Control Center (Usage History & Access Control)
+# Grant and inspect time-bounded CDP debug authorization
+cux browser grant --ttl 30m
+cux browser auth-status
+cux browser status
+
+# List open tabs, navigate (new tab by default; --same-tab to replace), and extract DOM
+cux browser tabs --app "Google Chrome"
+cux browser dom --app "Google Chrome"
+cux browser eval "document.title" --nav-epoch 1 --require-cdp
+
+# Revoke CDP grant when finished
+cux browser revoke
+```
+
+### 5. Access Control, Window Sandbox, Insights & Usage Tracking (`dashboard`, `sandbox`, `insights`, `bill`)
+- **App Authorization & PiP Settings (`cux dashboard`)**: Manage global/allowlist app permissions, inspect billing history, and live-configure Mini PiP layout (`stacked` / `tabbed` / `grid2x2`) and width (`220–480 pt`).
+- **Window Sandbox (`cux sandbox`)**: Move background target windows to a peripheral region (`park`) while keeping GPU surfaces live for PiP, and `restore` their original frame afterward.
+- **UI Learning Insights (`cux insights`)**: Inspect continuity and learned-path optimization reports per app.
+- **Session Telemetry (`cux bill`, `cux bills`)**: Record task duration, tool execution time, tokens, and USD/CNY cost across single or concurrent Agent workflows.
+
+```bash
 cux dashboard
-
-# Park and restore a background app window
-cux sandbox --park --app "WeChat"
-cux sandbox --restore
-
-# Finish a task session and close the Live PiP preview
-cux bill --finish --agent "Codex" --model "gpt-5"
+cux sandbox park "WeChat"
+cux sandbox restore
+cux insights --app "Google Chrome" --limit 20
+cux bill --finish --agent "Codex" --model "gpt-5.4"
 ```
 
-### 5. MCP Server Tools Reference (17 Tools)
-When running as an MCP server (`cux mcp`), the following tools are exposed over `stdio` JSON-RPC 2.0:
+### 6. MCP Server Tools Reference (20 Tools)
+When running as an MCP server (`cux mcp`), the following **20** tools are exposed over `stdio` JSON-RPC 2.0:
 
 | Tool | Description |
 | :--- | :--- |
-| `cux_status` | Check TCC permissions, daemon connection, screen geometry, and cursor coordinates |
-| `cux_apps` | List running GUI apps & windows, or launch/activate/resize a target application |
-| `cux_snapshot` | Capture hybrid UI snapshot (`@e1..@eN`) with `compact`, `diff`, and optional SoM image |
-| `cux_query` | Query matching UI elements by `role` or `text` without a full tree dump |
-| `cux_click` | Click by `@eX` reference, fuzzy label, or `(x, y)` coordinates (`left`/`right`/`double`/`ax_native`) |
-| `cux_move` | Move virtual pointer to `@eX` or `(x, y)` |
-| `cux_type` | Input text via `AXValue` or transactional pasteboard with `clear` and `submit` options |
-| `cux_press` | Send key press or shortcut combination (`cmd+c`, `cmd+shift+p`, `enter`, `escape`, `tab`) |
-| `cux_scroll` | Pixel scrolling (`dx`, `dy`) at current pointer or target `@eX` |
-| `cux_drag` | Drag between two element references (`@e1` -> `@e2`) or coordinate pairs |
+| `cux_status` | Check TCC permissions, daemon connection, screen geometry, active app, and cursor coordinates |
+| `cux_stream_start` | Start continuous in-memory desktop frame capture for real-time verification |
+| `cux_stream_stop` | Stop continuous desktop frame capture and clear the frame buffer |
+| `cux_stream_status` | Query current continuous frame stream state and buffer telemetry |
+| `cux_apps` | List running GUI apps/windows, launch/focus, open Finder paths quietly, or move/resize in background |
+| `cux_snapshot` | Capture hybrid snapshot (`sN:@eX`, DOM-first for browsers) with `compact`, `since` incremental diff, and `som` |
+| `cux_query` | Query matching UI elements by `role` or `text` without dumping the full tree |
+| `cux_upload_file` | Select and confirm a local file path inside an open NSOpenPanel dialog (requires `focus: true`) |
+| `cux_secondary_action` | Trigger native Accessibility actions (`AXShowMenu`, `AXIncrement`, `AXDecrement`, etc.) with `snapshot_id` |
+| `cux_click` | Click by `sN:@eX`, label, or `(x, y)` with `snapshot_id`, `nav_epoch`, `confirm`, and `focus` guardrails |
+| `cux_move` | Smoothly glide virtual pointer to `@eX` or `(x, y)` (physical move requires `focus: true`) |
+| `cux_type` | Input text/image via `AXValue`, CDP/DOM, or pasteboard with `clear`, `submit`, `require_focus`, and `nav_epoch` |
+| `cux_batch` | Preflight-validated batch with circuit breaker (`stop_on_noop`, modal/refusal halt) and single trailing diff |
+| `cux_press` | Send key press or shortcut (focus-stealing combos like `cmd+l` refuse with `focus_required` unless `focus: true`) |
+| `cux_scroll` | Pixel scrolling (`dx`, `dy`) or `to: top\|bottom` across native apps and background browser windows |
+| `cux_drag` | Drag between refs/coords (background titlebar move native; non-titlebar requires `focus: true`) |
 | `cux_wait` | Poll until target text appears on screen (AX + OCR) or sleep for fixed seconds |
-| `cux_batch` | Execute multiple DSL commands (`click`, `type`, `press`, `wait`) in one call |
-| `cux_upload_file` | Select and confirm a local file path inside a macOS Open/Save file dialog |
-| `cux_secondary_action` | Trigger native Accessibility actions (`AXShowMenu`, `AXIncrement`, `AXDecrement`, etc.) |
-| `cux_browser` | Inspect tabs, simplified DOM, or run JavaScript in Chrome, Safari, Arc, Brave, and Edge |
-| `cux_sandbox` | Park or restore background windows during automation |
-| `cux_bill` | Query or finalize task session telemetry and close active PiP preview sessions |
+| `cux_browser` | `tabs`/`navigate`/`eval`/`click`/`dom`/`debug`/`status`/`grant`/`revoke`/`auth_status` with `nav_epoch` & TTL grants |
+| `cux_sandbox` | Park or restore background windows in Ghost Space sandbox |
+| `cux_bill` | Query or finalize session telemetry and close only that session's Live PiP preview |
 
 ---
 
@@ -170,22 +214,22 @@ When running as an MCP server (`cux mcp`), the following tools are exposed over 
 flowchart TB
     subgraph L1["1. Agent Protocol & Interface Layer"]
         direction LR
-        L1_A["MCP Server (stdio JSON-RPC 2.0)"] ~~~ L1_B["cux CLI Subcommands"] ~~~ L1_C["Codex Plugin & Agent Skills"]
+        L1_A["MCP Server (20 Tools · stdio JSON-RPC 2.0)"] ~~~ L1_B["cux CLI Subcommands"] ~~~ L1_C["Codex Plugin & Agent Skills"]
     end
 
     subgraph L2["2. Session Governance & Security Layer"]
         direction LR
-        L2_A["App Allowlist & Consent Guard"] ~~~ L2_B["Secure Input / Password Shield"] ~~~ L2_C["@eX Ref Map / Audit Log / Billing"]
+        L2_A["BackgroundGuard & Focus Receipts"] ~~~ L2_B["CDP TTL Grants / Allowlist / Secure Input"] ~~~ L2_C["Session Isolation / Audit / Billing"]
     end
 
     subgraph L3["3. Core Perception & Action Engine Layer"]
         direction LR
-        L3_A["Hybrid Perception Pipeline<br/>AXUIElement Tree · Vision OCR · SoM · Diff"] ~~~ L3_B["Hybrid Action Execution Pipeline<br/>AXPress / Background postToPid / Browser Bridge / Sandbox"]
+        L3_A["Hybrid Perception Pipeline<br/>AXUIElement · Vision OCR · DOM · Versioned sN Diff · SoM"] ~~~ L3_B["Hybrid Action Execution Pipeline<br/>AXPress / postToPid / CDPClient / BatchEngine / Sandbox"]
     end
 
     subgraph L4["4. Companion Daemon & OS Layer"]
         direction LR
-        L4_A["Unix Socket IPC"] ~~~ L4_B["ComputerUseX.app Control Center"] ~~~ L4_C["Live PiP Preview & Overlay HUD"]
+        L4_A["Unix Socket IPC & Concurrency"] ~~~ L4_B["ComputerUseX.app Control Center"] ~~~ L4_C["Multi-Agent Mini PiP & Soft Aurora HUD"]
     end
 
     L1 --> L2 --> L3 --> L4
@@ -195,37 +239,34 @@ flowchart TB
 
 | Layer | Core Modules | Source Path | Responsibilities |
 | :--- | :--- | :--- | :--- |
-| **1. Agent Protocol & Interface Layer** | `MCPServer`<br/>`cux` CLI<br/>`Plugins & Skills` | `Sources/OCUCore/MCP/`<br/>`Sources/cux/`<br/>`plugins/codex/` | Parses MCP (`stdio` JSON-RPC 2.0) and CLI requests; provides the native OpenAI Codex plugin and reusable Agent Skill definitions. |
-| **2. Session Governance & Security Layer** | `AuditAndSecurityGuard`<br/>`SessionBillingManager`<br/>`Models` | `Sources/OCUCore/Safety/`<br/>`Sources/OCUCore/Models/` | Enforces app allowlists and triggers interactive approval prompts; detects `SecureEventInput` and password fields to block sensitive keystrokes; performs real-time `KERN_PROCARGS2` operator/model detection; persists `@e1..@eN` mappings and `~/.computerusex/` audit/billing logs. |
-| **3. Core Perception & Action Engine Layer** | **Perception**: `AXScanner` / `VisionOCRScanner` / `ScreenCaptureService` / `ElementSnapshotStore`<br/>**Execution**: `MouseController` / `KeyboardController` / `AppWorkspaceController` / `BrowserBridgeController` / `SyntheticFocusEnforcer` | `Sources/OCUCore/Perception/`<br/>`Sources/OCUCore/Action/`<br/>`Sources/OCUCore/Permissions/` | **Perception**: Traverses `AXUIElement` trees (with off-Space remote token discovery & automatic Chromium UI Zoom calibration) + Apple `Vision` OCR (`IoU > 0.45` deduplication) + `dHash` fingerprints + SoM annotation + post-action incremental diffs.<br/>**Execution**: **3-tier routing** (Tier 1 native `AXPress`/`AXValue` → Tier 2 background `CGEvent.postToPid` → Tier 3 hardware `CGEvent` fallback), multi-monitor/cross-Space zero-interruption window handling, rich-text editor activation, browser DOM/JS bridge, and window sandboxing. |
-| **4. Companion Daemon & OS Layer** | `UnixSocketIPC`<br/>`ComputerUseXApp` | `Sources/OCUCore/IPC/`<br/>`Sources/ComputerUseXApp/` | Bridges stateless CLI calls to the resident `ComputerUseX.app` via `/tmp/cux-<uid>.sock`, hosting the Control Center, smart background Live PiP preview (auto-hidden when target window is already frontmost), and screen overlay HUD. |
+| **1. Agent Protocol & Interface Layer** | `MCPServer`<br/>`cux` CLI<br/>`Plugins & Skills` | `Sources/OCUCore/MCP/`<br/>`Sources/cux/`<br/>`plugins/codex/` | Parses 20 MCP (`stdio` JSON-RPC 2.0) tools and CLI subcommands (`config`, `insights`, `browser grant`, etc.); provides the native Codex plugin and Agent Skill definitions. |
+| **2. Session Governance & Security Layer** | `BackgroundGuard`<br/>`BrowserDebugGrantManager`<br/>`AuditAndSecurityGuard`<br/>`SessionBillingManager`<br/>`UILearningTelemetry` | `Sources/OCUCore/Safety/`<br/>`Sources/OCUCore/Models/` | Enforces background-first refusal codes and focus receipts; manages TTL grants for Chromium 144+ CDP attaches; enforces app allowlists, password/`SecureEventInput` shields, real-time agent normalization, per-session billing, and UI learning telemetry. |
+| **3. Core Perception & Action Engine Layer** | **Perception**: `AXScanner` / `VisionOCRScanner` / `ScreenCaptureService` / `ElementSnapshotStore` / `PostActionVerifier` / `PiPLayoutGeometry` / `DesktopFrameStream`<br/>**Execution**: `MouseController` / `KeyboardController` / `ActionVisualChoreographer` / `AppWorkspaceController` / `BrowserBridgeController` / `BrowserNavigationEpochTracker` / `CDPClient` / `SyntheticFocusEnforcer` | `Sources/OCUCore/Perception/`<br/>`Sources/OCUCore/Action/`<br/>`Sources/OCUCore/Permissions/` | **Perception**: Off-Space `AXWindow` discovery + Chromium UI Zoom calibration + Apple `Vision` OCR + DOM-first browser snapshots + monotonic `sN` snapshot history (20) + `--since` incremental diffs + 5-state verification + PiP layout math & continuous frame streaming.<br/>**Execution**: 3-tier routing (`AXPress`/`AXValue` → background `CGEvent.postToPid` → explicit `--focus` fallback), `DevToolsActivePort`/CDP/AppleScript browser bridge with `nav_epoch`, and background window geometry/sandbox control. |
+| **4. Companion Daemon & OS Layer** | `UnixSocketIPC`<br/>`BatchExecutionEngine`<br/>`CommandConcurrencyCoordinator`<br/>`ExecutionSessionContext`<br/>`ComputerUseXApp` | `Sources/OCUCore/IPC/`<br/>`Sources/ComputerUseXApp/` | Bridges stateless CLI/MCP calls over `/tmp/cux-<uid>.sock` with per-session concurrency isolation, preflighted batch execution with circuit breaking, the Control Center (`cux dashboard`), multi-agent Mini PiP (`stacked` / `tabbed` / `grid2x2`, TipKit margin cropping), and soft Gemini Aurora HUD. |
 
 ---
 
 ## 🧭 Extensibility & Future Architecture Roadmap
 
-`ComputerUseX` is designed with modular boundaries inside `Sources/OCUCore/` so the core perception and execution pipeline can be extended in the following directions:
+`ComputerUseX` keeps modular boundaries inside `Sources/OCUCore/` so the perception and execution pipeline can grow in these directions:
 
 ### 1. Cross-Platform OS Backends (Linux & Windows)
-The upper layers (MCP Server, CLI router, Snapshot Diff Engine, Reference Mapping, and Audit/Billing) operate on platform-agnostic `UIElementNode` and `SnapshotResult` structs. Future work abstracts OS-specific drivers behind protocol interfaces:
-- **macOS (Current)**: `AXUIElement` + Apple `Vision` + `CoreGraphics`.
-- **Linux (Planned)**: `AT-SPI2` accessibility bus + `X11` (`XTest` / `XComposite`) / `Wayland` (`wlr-screencopy` / `ydotool`) + ONNX/Tesseract OCR.
-- **Windows (Planned)**: Windows `UIAutomation` (`IUIAutomation`) + `WinRT GraphicsCapture` + `SendInput` / `Windows.Media.Ocr`.
+Upper layers (MCP Server, CLI router, Snapshot Diff Engine, Reference Mapping, Governance & Billing) operate on platform-agnostic structs. Future work abstracts OS drivers behind protocols:
+- **macOS (Current)**: `AXUIElement` + Apple `Vision` + `CoreGraphics` + CDP.
+- **Linux (Planned)**: `AT-SPI2` + `X11`/`Wayland` + ONNX/Tesseract OCR.
+- **Windows (Planned)**: `IUIAutomation` + `WinRT GraphicsCapture` + `SendInput` / `Windows.Media.Ocr`.
 
 ### 2. Pluggable Local VLM & Custom Grounding Providers
-For applications rendered entirely inside a GPU canvas (e.g., games, remote desktop viewers, custom Flutter/Skia surfaces) where neither `AXUIElement` nor text OCR captures icon semantics:
-- Introduce a `GroundingProvider` protocol in Layer 3 allowing external or local Apple Silicon MLX / CoreML UI detection models (such as OmniParser or UI-TARS) to plug directly into the `@e1..@eN` fusion pipeline alongside `AXEngine` and `VisionOCREngine`.
+For pure GPU-canvas surfaces (games, remote viewers, custom Flutter/Skia apps), introduce a `GroundingProvider` protocol enabling local Apple Silicon MLX / CoreML UI detectors (OmniParser, UI-TARS) to plug directly into the `@e1..@eN` fusion pipeline.
 
-### 3. Direct Chrome DevTools Protocol (CDP) & WebDriver BiDi Engine
-Currently `BrowserBridge` uses AppleScript/JXA for zero-config inspection of open browser windows. Extending `BrowserBridge` with an optional direct **CDP WebSocket client** will enable:
-- Full Accessibility Tree (`Accessibility.getFullAXTree`) and shadow-DOM inspection inside Chromium browsers.
-- Network request interception and console log streaming during Agent web workflows.
+### 3. Extended CDP / WebDriver BiDi Observability
+Direct **CDP WebSocket transport** (`DevToolsActivePort` auto-discovery, TTL grants, `nav_epoch`, DOM snapshots, trusted clicks/scroll/input) shipped in **v1.2.0**. Next steps extend it with full `Accessibility.getFullAXTree` shadow-DOM piercing, network request interception, console log streaming, and WebDriver BiDi compatibility.
 
 ### 4. Workflow Recording & Deterministic Replay (`cux record` / `cux replay`)
-By hooking into macOS event taps and Layer 3 snapshots, human actions can be recorded into semantic `cux batch` workflows (binding actions to resilient `@eX` role/title selectors rather than brittle `(x, y)` coordinates) and exported as reusable Agent Skills.
+Record human actions into resilient semantic `cux batch` workflows (binding to role/title selectors rather than brittle coordinates) and export them as reusable Agent Skills.
 
 ### 5. Remote & VM Sandbox Execution Target (`cux --remote`)
-Because Layer 1–2 and Layer 3–5 communicate through structured command models and IPC payloads, `cux` can be extended to forward execution over SSH or gRPC to an isolated **macOS Virtualization.framework VM** (e.g., Tart), allowing Agents to run untrusted workflows inside a disposable virtual desktop while streaming the Live PiP preview back to the host.
+Forward IPC commands over SSH or gRPC to an isolated **macOS Virtualization.framework VM** (e.g., Tart), streaming the Live PiP preview back to the host.
 
 ---
 
@@ -234,21 +275,22 @@ Because Layer 1–2 and Layer 3–5 communicate through structured command model
 ```text
 ComputerUseX/
 ├── Package.swift                       # Swift 6 package manifest (OCUCore, cux, ComputerUseXApp)
+├── assets/demos/                       # Privacy-sanitized v1.2.0 feature demo GIFs
 ├── Sources/
 │   ├── OCUCore/                        # Core engine library
-│   │   ├── Models/                     # UIElementRef, SnapshotResult, IPC & Audit models
-│   │   ├── Perception/                 # AXScanner, VisionOCRScanner, ScreenCaptureService, ElementSnapshotStore, SoMAnnotator
-│   │   ├── Action/                     # MouseController, KeyboardController, AppWorkspaceController, BrowserBridgeController, SyntheticFocusEnforcer
+│   │   ├── Models/                     # UIElementRef, SnapshotResult, IPC, Guardrail & Audit models
+│   │   ├── Perception/                 # AXScanner, VisionOCRScanner, ElementSnapshotStore, PostActionVerifier, PiPLayoutGeometry, DesktopFrameStream, SoMAnnotator
+│   │   ├── Action/                     # MouseController, KeyboardController, ActionVisualChoreographer, CDPClient, BrowserBridgeController, BrowserNavigationEpochTracker, AppWorkspaceController, SyntheticFocusEnforcer
 │   │   ├── Permissions/                # PermissionManager & multi-display geometry discovery
-│   │   ├── Safety/                     # AuditAndSecurityGuard, KillSwitchMonitor & SessionBillingManager
-│   │   ├── IPC/                        # UnixSocketIPC & OCUCommandExecutor (/tmp/cux-<uid>.sock)
-│   │   └── MCP/                        # stdio JSON-RPC 2.0 MCP Server (17 tools)
+│   │   ├── Safety/                     # BackgroundGuard, BrowserDebugGrantManager, AuditAndSecurityGuard, KillSwitchMonitor, RealtimeSafetyMonitor, SessionBillingManager, UILearningTelemetry
+│   │   ├── IPC/                        # UnixSocketIPC, BatchExecutionEngine, CommandConcurrencyCoordinator, ExecutionSessionContext, StreamingSession, OCUCommandExecutor
+│   │   └── MCP/                        # stdio JSON-RPC 2.0 MCP Server (20 tools)
 │   ├── cux/                            # CLI & MCP executable entry point
-│   └── ComputerUseXApp/                # Companion macOS MenuBar app, Dashboard, VirtualCursor & Live PiP HUD
+│   └── ComputerUseXApp/                # Companion macOS MenuBar app, Control Center, VirtualCursor, Multi-Agent Mini PiP & Soft Aurora HUD
 ├── plugins/codex/                      # Native OpenAI Codex plugin (.codex-plugin & marketplace)
 ├── skills/computer-use-x/              # Agent Skill definition (SKILL.md)
 ├── scripts/                            # Build (build-app.sh) & one-click installer (install.sh)
-└── Tests/OCUCoreTests/                 # Unit test suite
+└── Tests/OCUCoreTests/                 # Unit & concurrency test suite
 ```
 
 ---
@@ -259,8 +301,8 @@ ComputerUseX/
 # Build release binaries and package ComputerUseX.app
 ./scripts/build-app.sh
 
-# Run unit tests
-swift test
+# Run full unit test suite (daemon-isolated)
+CUX_NO_DAEMON=1 swift test
 ```
 
 ---

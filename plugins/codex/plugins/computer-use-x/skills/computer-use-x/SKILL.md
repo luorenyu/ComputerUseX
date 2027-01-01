@@ -41,6 +41,7 @@ You can call the **`cux_*` MCP tools** (`cux_snapshot`, `cux_click`, `cux_type`,
 - Configure multi-agent Mini PiP layout/size live via `cux config --pip-layout <stacked|tabbed|grid2x2> --pip-width <220..480>`, and move/resize windows in background via `cux apps --app <name> --x <n> --y <n> [--width <n> --height <n>]`.
 - Chromium 144+ `DevToolsActivePort` / legacy CDP requires `cux browser grant --ttl 30m` (revoke with `cux browser revoke`); carry `nav_epoch` on browser actions.
 - `cux_batch` preflights every step before side effects, skips intermediate AX diffs when `trailing_diff: true` and `stop_on_noop: false`, circuit-breaks on failure/refusal/modal/window switch/`stop_on_noop`, and appends a single trailing incremental diff.
+- All 20 MCP tools are available (including `cux_stream_start`, `cux_stream_stop`, and `cux_stream_status`).
 
 ## WeChat Contact Search
 
