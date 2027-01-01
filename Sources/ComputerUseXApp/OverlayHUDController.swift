@@ -198,6 +198,10 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
                 } else {
                     self.targetWindowBounds = nil
                     self.targetAppName = nil
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        self.showBorderGlow = true
+                    }
+                    self.scheduleAutoFade()
                 }
 
             case .setActiveGlow(let active):
@@ -205,10 +209,8 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
                     self.refreshFallbackActiveScreen()
                 }
                 if !self.lastDesktopVisible && self.currentTargetWindowID > 0 {
-                    self.showBorderGlow = false
                     self.targetWindowBounds = nil
                     self.targetAppName = nil
-                    return
                 }
                 withAnimation(.easeInOut(duration: 0.25)) {
                     self.showBorderGlow = active
@@ -261,11 +263,14 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
                 }
                 MiniPreviewWindowController.shared.updateStatus(cleanedTitle, sessionKey: sessionKey)
                 if !isDashboardDemo && !self.lastDesktopVisible && self.currentTargetWindowID > 0 {
-                    self.showBorderGlow = false
                     self.targetWindowBounds = nil
                     self.targetAppName = nil
                     self.pillTitle = nil
                     self.pillSubtitle = nil
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        self.showBorderGlow = true
+                    }
+                    self.scheduleAutoFade()
                     return
                 }
                 if !isDashboardDemo, let pipBounds = MiniPreviewWindowController.shared.primaryVisibleWindowBounds, pipBounds.width >= 80 {
@@ -478,10 +483,14 @@ public final class HUDViewModel: ObservableObject, @unchecked Sendable {
                 let billSessionKey = sessionKey ?? bill.sessionKey
                 SessionBillWindowController.shared.recordCompletedBillSilently(bill)
                 MiniPreviewWindowController.shared.completeAndHidePreview(sessionKey: billSessionKey)
-                if self.desktopCursorSessionKey == billSessionKey || !MiniPreviewWindowController.shared.isAnyPreviewVisible {
+                let hasOtherActivePreviews = MiniPreviewWindowController.shared.isAnyPreviewVisible
+                if self.desktopCursorSessionKey == billSessionKey || !hasOtherActivePreviews {
                     VirtualCursorWindowController.shared.hideCursor()
                     self.desktopCursorSessionKey = nil
-                    withAnimation(.easeOut(duration: 0.25)) {
+                }
+                if !hasOtherActivePreviews {
+                    self.fadeWorkItem?.cancel()
+                    withAnimation(.easeOut(duration: 0.35)) {
                         self.showBorderGlow = false
                         self.targetWindowBounds = nil
                         self.targetAppName = nil
@@ -631,7 +640,7 @@ struct OverlayHUDRootView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .topLeading) {
-                // 1. Screen Edge Gemini Live Aurora Halo Border (Softened, low-distraction)
+                // 1. Screen Edge Gemini Live Aurora Halo Border (Balanced: clearly visible yet soft)
                 if viewModel.showBorderGlow && isCurrentActiveScreen {
                     ZStack {
                         // Outer Soft Diffused Aurora Bloom
@@ -639,36 +648,36 @@ struct OverlayHUDRootView: View {
                             .strokeBorder(
                                 LinearGradient(
                                     colors: [
-                                        GeminiPalette.skyBlue.opacity(0.18),
-                                        GeminiPalette.blue.opacity(0.20),
-                                        GeminiPalette.violet.opacity(0.22),
-                                        GeminiPalette.coral.opacity(0.16),
-                                        GeminiPalette.skyBlue.opacity(0.18)
+                                        GeminiPalette.skyBlue.opacity(0.28),
+                                        GeminiPalette.blue.opacity(0.30),
+                                        GeminiPalette.violet.opacity(0.32),
+                                        GeminiPalette.coral.opacity(0.26),
+                                        GeminiPalette.skyBlue.opacity(0.28)
                                     ],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 ),
-                                lineWidth: 5.0
+                                lineWidth: 7.0
                             )
-                            .blur(radius: 8)
+                            .blur(radius: 10)
 
-                        // Subtle Inner Gemini Aurora Edge
+                        // Crisp Inner Gemini Aurora Edge
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
                             .strokeBorder(
                                 LinearGradient(
                                     colors: [
-                                        GeminiPalette.skyBlue.opacity(0.38),
-                                        GeminiPalette.blue.opacity(0.40),
-                                        GeminiPalette.violet.opacity(0.42),
-                                        GeminiPalette.coral.opacity(0.35),
-                                        GeminiPalette.skyBlue.opacity(0.38)
+                                        GeminiPalette.skyBlue.opacity(0.50),
+                                        GeminiPalette.blue.opacity(0.52),
+                                        GeminiPalette.violet.opacity(0.54),
+                                        GeminiPalette.coral.opacity(0.48),
+                                        GeminiPalette.skyBlue.opacity(0.50)
                                     ],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 ),
-                                lineWidth: 1.5
+                                lineWidth: 2.0
                             )
-                            .shadow(color: GeminiPalette.blue.opacity(0.22), radius: 4)
+                            .shadow(color: GeminiPalette.blue.opacity(0.28), radius: 6)
                     }
                     .ignoresSafeArea()
                     .transition(.opacity)
@@ -686,10 +695,10 @@ struct OverlayHUDRootView: View {
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .strokeBorder(
                             GeminiPalette.auroraGradient,
-                            lineWidth: 1.25
+                            lineWidth: 1.5
                         )
-                        .opacity(0.45)
-                        .shadow(color: GeminiPalette.blue.opacity(0.20), radius: 4)
+                        .opacity(0.55)
+                        .shadow(color: GeminiPalette.blue.opacity(0.24), radius: 5)
                         .frame(width: winBounds.width, height: winBounds.height)
                         .position(
                             x: localX + winBounds.width / 2.0,
